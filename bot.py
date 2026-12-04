@@ -1,0 +1,262 @@
+import json
+import os
+import re
+from datetime import datetime, timezone
+import feedparser
+import psycopg2
+import requests
+from atproto import Client as BskyClient
+from google import genai
+from google.genai import types
+
+# Config from GitHub Secrets
+DB_URL = os.environ["postgresql://neondb_owner:npg_bh2HNFmzCw0G@ep-fancy-sky-bi1jfvco-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"]
+GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+BSKY_HANDLE = os.environ["https://bsky.app/profile/us837.bsky.social"]
+BSKY_PASS = os.environ["xtav-znph-pxf2-4i4v"]
+TG_TOKEN = os.environ["9024133909:AAHJk8MEJb0AFm8-taO2Br3d5FRR8n0wgWE"]
+TG_CHAT_ID = str(os.environ["Baman_BamanBot"])
+POST_INTERVAL_HOURS = 3  # Draft a new thought every 3 hours
+
+
+def get_db():
+    return psycopg2.connect(DB_URL)
+
+
+# 1. COLLECT RSS & BLUESKY POSTS
+def collect_news(conn):
+    with open("sources.json", "r") as f:
+        sources = json.load(f)
+
+    cur = conn.cursor()
+    new_count = 0
+
+    # Fetch RSS
+    for feed in sources["rss_feeds"]:
+        parsed = feedparser.parse(feed["url"])
+        for entry in parsed.entries[:5]:
+            url = entry.get("link", "")
+            title = entry.get("title", "").strip()
+            summary = re.sub("<[^<]+?>", "", entry.get("summary", ""))[:500].strip()
+            if not url or not title:
+                continue
+            cur.execute(
+                """
+                INSERT INTO seen_items (url, title, summary, source)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (url) DO NOTHING
+                """,
+                (url, title, summary, feed["name"]),
+            )
+            new_count += cur.rowcount
+
+    # Fetch Public Bluesky Feeds (No Auth Needed)
+    for handle in sources["bsky_accounts"]:
+        resp = requests.get(
+            "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",
+            params={"actor": handle, "limit": 5, "filter": "posts_no_replies"},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            continue
+        for item in resp.json().get("feed", []):
+            post = item.get("post", {})
+            uri = post.get("uri", "")
+            text = post.get("record", {}).get("text", "").strip()
+            if not uri or len(text) < 40:
+                continue
+            cur.execute(
+                """
+                INSERT INTO seen_items (url, title, summary, source)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (url) DO NOTHING
+                """,
+                (uri, text[:100], text[:500], f"bsky:{handle}"),
+            )
+            new_count += cur.rowcount
+
+    conn.commit()
+    print(f"Collected {new_count} new items.")
+
+
+# 2. CHECK TELEGRAM BUTTON CLICKS (STATELESS APPROVAL)
+def process_telegram_approvals(conn):
+    resp = requests.get(
+        f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates",
+        params={"allowed_updates": json.dumps(["callback_query"])},
+        timeout=10,
+    ).json()
+
+    updates = resp.get("result", [])
+    if not updates:
+        return
+
+    cur = conn.cursor()
+    bsky = None
+    max_update_id = 0
+
+    for upd in updates:
+        max_update_id = max(max_update_id, upd["update_id"])
+        cb = upd.get("callback_query")
+        if not cb or str(cb["from"]["id"]) != TG_CHAT_ID:
+            continue
+
+        action, draft_id = cb["data"].split(":")
+        draft_id = int(draft_id)
+        msg_id = cb["message"]["message_id"]
+
+        cur.execute("SELECT content, status FROM drafts WHERE id = %s", (draft_id,))
+        row = cur.fetchone()
+        if not row or row[1] != "pending":
+            continue
+
+        content = row[0]
+
+        if action == "approve":
+            if bsky is None:
+                bsky = BskyClient()
+                bsky.login(BSKY_HANDLE, BSKY_PASS)
+            bsky.send_post(text=content)
+            cur.execute("UPDATE drafts SET status = 'posted' WHERE id = %s", (draft_id,))
+            status_label = "✅ POSTED TO BLUESKY"
+        else:
+            cur.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft_id,))
+            status_label = "❌ REJECTED"
+
+        # Acknowledge button press & remove buttons
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery",
+            json={"callback_query_id": cb["id"], "text": status_label},
+        )
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/editMessageText",
+            json={
+                "chat_id": TG_CHAT_ID,
+                "message_id": msg_id,
+                "text": f"{status_label}\n\n{content}",
+            },
+        )
+
+    conn.commit()
+    # Clear processed Telegram updates
+    if max_update_id:
+        requests.get(
+            f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates",
+            params={"offset": max_update_id + 1},
+        )
+
+
+# 3. SYNTHESIZE & SEND FOR APPROVAL
+def maybe_draft_post(conn):
+    cur = conn.cursor()
+
+    # Check when the last draft was created
+    cur.execute(
+        """
+        SELECT EXTRACT(EPOCH FROM (NOW() - created_at)) / 3600
+        FROM drafts ORDER BY created_at DESC LIMIT 1
+        """
+    )
+    last_draft = cur.fetchone()
+    if last_draft and last_draft[0] < POST_INTERVAL_HOURS:
+        print(f"Skipping draft: last draft was {last_draft[0]:.1f}h ago.")
+        return
+
+    # Fetch unprocessed news
+    cur.execute(
+        """
+        SELECT url, title, summary, source FROM seen_items
+        WHERE processed = FALSE ORDER BY created_at DESC LIMIT 25
+        """
+    )
+    items = cur.fetchall()
+    if len(items) < 3:
+        print("Not enough new stories yet to connect dots.")
+        return
+
+    # Fetch recent posts to avoid repeating angles
+    cur.execute("SELECT content FROM drafts WHERE status = 'posted' ORDER BY id DESC LIMIT 5")
+    past_posts = [r[0] for r in cur.fetchall()]
+
+    digest = "\n".join([f"- [{s}] {t}: {sm}" for _, t, sm, s in items])
+    history = "\n".join([f"- {p}" for p in past_posts]) or "None yet."
+
+    prompt = f"""
+You are a sharp, insightful technology journalist and systems engineer specializing in AI, semiconductors, chip design, robotics, machine learning, and programming languages.
+
+Read the latest industry signals below and connect the dots between two or more trends, or extract a non-obvious engineering/industry insight.
+
+STRICT RULES:
+1. Write a standalone thought/observation. Do NOT summarize articles like a news anchor.
+2. Under 280 characters total (hard ceiling: 295 characters).
+3. NO URLs, NO hashtags (#), NO emojis, NO quotation marks around the post.
+4. Sound human, analytical, and slightly contrarian or forward-looking.
+5. Do not repeat angles from your recent posts.
+
+RECENT POSTS (avoid repeating):
+{history}
+
+LATEST SIGNALS:
+{digest}
+"""
+
+    ai = genai.Client(api_key=GEMINI_KEY)
+    response = ai.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+        config=types.GenerateContentConfig(temperature=0.7),
+    )
+
+    draft = response.text.strip().strip('"')
+    # Strip any accidental hashtags or URLs
+    draft = re.sub(r"https?://\S+|#\w+", "", draft).strip()
+    if len(draft) > 295:
+        draft = draft[:292].rsplit(" ", 1)[0] + "..."
+
+    # Save draft & mark items processed
+    cur.execute(
+        "INSERT INTO drafts (content) VALUES (%s) RETURNING id",
+        (draft,),
+    )
+    draft_id = cur.fetchone()[0]
+
+    urls = [item[0] for item in items]
+    cur.execute("UPDATE seen_items SET processed = TRUE WHERE url = ANY(%s)", (urls,))
+    conn.commit()
+
+    # Send to Telegram with inline approval buttons
+    tg_resp = requests.post(
+        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+        json={
+            "chat_id": TG_CHAT_ID,
+            "text": f"📝 *New Bluesky Draft* ({len(draft)}/295 chars)\n\n{draft}",
+            "parse_mode": "Markdown",
+            "reply_markup": {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Approve & Post", "callback_data": f"approve:{draft_id}"},
+                        {"text": "❌ Reject", "callback_data": f"reject:{draft_id}"},
+                    ]
+                ]
+            },
+        },
+        timeout=10,
+    ).json()
+
+    if tg_resp.get("ok"):
+        cur.execute(
+            "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
+            (tg_resp["result"]["message_id"], draft_id),
+        )
+        conn.commit()
+    print(f"Sent draft #{draft_id} to Telegram.")
+
+
+if __name__ == "__main__":
+    conn = get_db()
+    try:
+        process_telegram_approvals(conn)
+        collect_news(conn)
+        maybe_draft_post(conn)
+    finally:
+        conn.close()

@@ -1,0 +1,9 @@
+atproto>=0.0.55
+feedparser>=6.0.11
+google-genai>=1.0.0
+psycopg2-binary>=2.9.9
+requests>=2.32.3
+
+
+
+postgresql://neondb_owner:npg_bh2HNFmzCw0G@ep-fancy-sky-bi1jfvco-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require
