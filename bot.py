@@ -10,12 +10,12 @@ from google import genai
 from google.genai import types
 
 # Config from GitHub Secrets
-DB_URL = os.environ["postgresql://neondb_owner:npg_bh2HNFmzCw0G@ep-fancy-sky-bi1jfvco-pooler.c-5.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"]
+DB_URL = os.environ["DATABASE_URL"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-BSKY_HANDLE = os.environ["https://bsky.app/profile/us837.bsky.social"]
-BSKY_PASS = os.environ["xtav-znph-pxf2-4i4v"]
-TG_TOKEN = os.environ["9024133909:AAHJk8MEJb0AFm8-taO2Br3d5FRR8n0wgWE"]
-TG_CHAT_ID = str(os.environ["Baman_BamanBot"])
+BSKY_HANDLE = os.environ["BSKY_HANDLE"]
+BSKY_PASS = os.environ["BSKY_APP_PASSWORD"]
+TG_TOKEN = os.environ["TG_BOT_TOKEN"]
+TG_CHAT_ID = str(os.environ["TG_CHAT_ID"])
 POST_INTERVAL_HOURS = 3  # Draft a new thought every 3 hours
 
 
