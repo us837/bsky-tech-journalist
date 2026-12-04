@@ -1,0 +1,18 @@
+{
+  "rss_feeds": [
+    {"name": "NVIDIA Blog", "url": "https://blogs.nvidia.com/feed/"},
+    {"name": "OpenAI News", "url": "https://openai.com/news/rss.xml"},
+    {"name": "Anthropic News", "url": "https://www.anthropic.com/news/rss.xml"},
+    {"name": "IEEE Spectrum Robotics", "url": "https://spectrum.ieee.org/feeds/topic/robotics.rss"},
+    {"name": "SemiEngineering", "url": "https://semiengineering.com/feed/"},
+    {"name": "Rust Blog", "url": "https://blog.rust-lang.org/feed.xml"},
+    {"name": "Hacker News Best", "url": "https://hnrss.org/best?points=150"}
+  ],
+  "bsky_accounts": [
+    "karpathy.bsky.social",
+    "ylecun.bsky.social",
+    "simonwillison.net",
+    "fchollet.bsky.social",
+    "hardmaru.bsky.social"
+  ]
+}
