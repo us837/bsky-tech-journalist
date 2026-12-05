@@ -247,12 +247,14 @@ LATEST SIGNALS:
     ).json()
 
     if tg_resp.get("ok"):
-        cur.execute(
-            "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
-            (tg_resp["result"]["message_id"], draft_id),
-        )
-        conn.commit()
+    cur.execute(
+        "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
+        (tg_resp["result"]["message_id"], draft_id),
+    )
+    conn.commit()
     print(f"Sent draft #{draft_id} to Telegram.")
+    else:
+    raise RuntimeError(f"Telegram sendMessage failed: {tg_resp}")
 
 
 if __name__ == "__main__":
