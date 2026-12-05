@@ -205,7 +205,7 @@ LATEST SIGNALS:
 
     ai = genai.Client(api_key=GEMINI_KEY)
     response = ai.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.7),
     )
