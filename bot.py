@@ -1,7 +1,6 @@
 import json
 import os
 import re
-from datetime import datetime, timezone
 import feedparser
 import psycopg2
 import requests
@@ -15,7 +14,7 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 BSKY_HANDLE = os.environ["BSKY_HANDLE"]
 BSKY_PASS = os.environ["BSKY_APP_PASSWORD"]
 TG_TOKEN = os.environ["TG_BOT_TOKEN"]
-TG_CHAT_ID = str(os.environ["TG_CHAT_ID"])
+TG_CHAT_ID = str(os.environ["TG_CHAT_ID"]).strip()
 POST_INTERVAL_HOURS = 3  # Draft a new thought every 3 hours
 
 
@@ -28,17 +27,17 @@ def get_db():
 
 # 1. COLLECT RSS & BLUESKY POSTS
 def collect_news(conn):
-    with open("sources.json", "r") as f:
+    with open("sources.json", "r", encoding="utf-8") as f:
         sources = json.load(f)
 
     cur = conn.cursor()
     new_count = 0
 
     # Fetch RSS
-    for feed in sources["rss_feeds"]:
+    for feed in sources.get("rss_feeds", []):
         parsed = feedparser.parse(feed["url"])
         for entry in parsed.entries[:5]:
-            url = entry.get("link", "")
+            url = entry.get("link", "").strip()
             title = entry.get("title", "").strip()
             summary = re.sub("<[^<]+?>", "", entry.get("summary", ""))[:500].strip()
             if not url or not title:
@@ -54,7 +53,7 @@ def collect_news(conn):
             new_count += cur.rowcount
 
     # Fetch Public Bluesky Feeds (No Auth Needed)
-    for handle in sources["bsky_accounts"]:
+    for handle in sources.get("bsky_accounts", []):
         resp = requests.get(
             "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",
             params={"actor": handle, "limit": 5, "filter": "posts_no_replies"},
@@ -64,7 +63,7 @@ def collect_news(conn):
             continue
         for item in resp.json().get("feed", []):
             post = item.get("post", {})
-            uri = post.get("uri", "")
+            uri = post.get("uri", "").strip()
             text = post.get("record", {}).get("text", "").strip()
             if not uri or len(text) < 40:
                 continue
@@ -126,10 +125,10 @@ def process_telegram_approvals(conn):
             cur.execute("UPDATE drafts SET status = 'rejected' WHERE id = %s", (draft_id,))
             status_label = "❌ REJECTED"
 
-        # Acknowledge button press & remove buttons
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery",
             json={"callback_query_id": cb["id"], "text": status_label},
+            timeout=10,
         )
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/editMessageText",
@@ -138,14 +137,15 @@ def process_telegram_approvals(conn):
                 "message_id": msg_id,
                 "text": f"{status_label}\n\n{content}",
             },
+            timeout=10,
         )
 
     conn.commit()
-    # Clear processed Telegram updates
     if max_update_id:
         requests.get(
             f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates",
             params={"offset": max_update_id + 1},
+            timeout=10,
         )
 
 
@@ -211,7 +211,6 @@ LATEST SIGNALS:
     )
 
     draft = response.text.strip().strip('"')
-    # Strip any accidental hashtags or URLs
     draft = re.sub(r"https?://\S+|#\w+", "", draft).strip()
     if len(draft) > 295:
         draft = draft[:292].rsplit(" ", 1)[0] + "..."
@@ -247,14 +246,14 @@ LATEST SIGNALS:
     ).json()
 
     if tg_resp.get("ok"):
-    cur.execute(
-        "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
-        (tg_resp["result"]["message_id"], draft_id),
-    )
-    conn.commit()
-    print(f"Sent draft #{draft_id} to Telegram.")
+        cur.execute(
+            "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
+            (tg_resp["result"]["message_id"], draft_id),
+        )
+        conn.commit()
+        print(f"Sent draft #{draft_id} to Telegram.")
     else:
-    raise RuntimeError(f"Telegram sendMessage failed: {tg_resp}")
+        raise RuntimeError(f"Telegram sendMessage failed: {tg_resp}")
 
 
 if __name__ == "__main__":
