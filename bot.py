@@ -20,7 +20,10 @@ POST_INTERVAL_HOURS = 3  # Draft a new thought every 3 hours
 
 
 def get_db():
-    return psycopg2.connect(DB_URL)
+    dsn = DB_URL.strip()
+    if not dsn.startswith(("postgres://", "postgresql://")):
+        raise ValueError("DATABASE_URL must start with postgresql://")
+    return psycopg2.connect(dsn)
 
 
 # 1. COLLECT RSS & BLUESKY POSTS
