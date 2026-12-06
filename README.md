@@ -99,11 +99,11 @@ Navigate to **Settings → Secrets and variables → Actions → Repository secr
 | Secret Name | Description | Example |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | Full Neon PostgreSQL connection URI | `postgresql://user:pass@ep-xyz.neon.tech/neondb?sslmode=require` |
-| `GEMINI_API_KEY` | Google AI Studio API key | `AIzaSy...` |
+| `GEMINI_API_KEY` | Google AI Studio API key | `AIy...` |
 | `BSKY_HANDLE` | Your Bluesky handle (without `@`) | `yourname.bsky.social` |
 | `BSKY_APP_PASSWORD` | Bluesky App Password (not your main password) | `xxxx-xxxx-xxxx-xxxx` |
-| `TG_BOT_TOKEN` | Telegram Bot API token from `@BotFather` | `123456789:ABCdef...` |
-| `TG_CHAT_ID` | Your personal Telegram numeric chat ID | `987654321` |
+| `TG_BOT_TOKEN` | Telegram Bot API token from `@BotFather` | `1def...` |
+| `TG_CHAT_ID` | Your personal Telegram numeric chat ID | `921` |
 
 ### 4️⃣ Run & Verify
 1. Go to the **Actions** tab in your repository.
