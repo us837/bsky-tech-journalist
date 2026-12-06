@@ -6,13 +6,30 @@
     {"name": "IEEE Spectrum Robotics", "url": "https://spectrum.ieee.org/feeds/topic/robotics.rss"},
     {"name": "SemiEngineering", "url": "https://semiengineering.com/feed/"},
     {"name": "Rust Blog", "url": "https://blog.rust-lang.org/feed.xml"},
-    {"name": "Hacker News Best", "url": "https://hnrss.org/best?points=150"}
+    {"name": "Hacker News Best", "url": "https://hnrss.org/best?points=150"},
+    {"name": "Google DeepMind", "url": "https://deepmind.google/blog/rss.xml"},
+    {"name": "Google Research", "url": "https://research.google/blog/rss/"},
+    {"name": "Hugging Face", "url": "https://huggingface.co/blog/feed.xml"},
+    {"name": "NVIDIA Developer", "url": "https://developer.nvidia.com/blog/feed/"},
+    {"name": "Meta Engineering", "url": "https://engineering.fb.com/feed/"},
+    {"name": "PyTorch", "url": "https://pytorch.org/blog/feed.xml"},
+    {"name": "Ollama", "url": "https://ollama.com/blog/rss.xml"},
+    {"name": "Ars Technica", "url": "https://feeds.arstechnica.com/arstechnica/index"},
+    {"name": "MIT Technology Review", "url": "https://www.technologyreview.com/feed/"},
+    {"name": "Techmeme", "url": "https://www.techmeme.com/feed.xml"},
+    {"name": "The Register", "url": "https://www.theregister.com/headlines.atom"},
+    {"name": "IEEE Spectrum", "url": "https://spectrum.ieee.org/feeds/feed.rss"}
+
   ],
   "bsky_accounts": [
     "karpathy.bsky.social",
     "ylecun.bsky.social",
     "simonwillison.net",
     "fchollet.bsky.social",
-    "hardmaru.bsky.social"
+    "hardmaru.bsky.social",
+    "ai2.bsky.social",
+    "hf.co",
+    "eleutherai.bsky.social",
+    "mozilla.org"
   ]
 }

@@ -1,12 +1,16 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
+import socket
 import feedparser
 import psycopg2
 import requests
 from atproto import Client as BskyClient
 from google import genai
 from google.genai import types
+
+socket.setdefaulttimeout(10)
 
 # Config from GitHub Secrets
 DB_URL = os.environ["DATABASE_URL"]
@@ -17,6 +21,10 @@ TG_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = str(os.environ["TG_CHAT_ID"]).strip()
 POST_INTERVAL_HOURS = 3  # Draft a new thought every 3 hours
 
+HEADERS = {
+    "User-Agent": "bsky-tech-journalist/1.0 (+https://github.com/us837/bsky-tech-journalist)"
+}
+
 
 def get_db():
     dsn = DB_URL.strip()
@@ -25,57 +33,71 @@ def get_db():
     return psycopg2.connect(dsn)
 
 
-# 1. COLLECT RSS & BLUESKY POSTS
+def fetch_rss_feed(feed):
+    resp = requests.get(feed["url"], headers=HEADERS, timeout=10)
+    resp.raise_for_status()
+    parsed = feedparser.parse(resp.text)
+    rows = []
+    for entry in parsed.entries[:4]:
+        url = entry.get("link", "").strip()
+        title = entry.get("title", "").strip()
+        summary = re.sub("<[^<]+?>", "", entry.get("summary", ""))[:500].strip()
+        if url and title:
+            rows.append((url, title, summary, feed["name"]))
+    return rows
+
+
+def fetch_bsky_account(handle):
+    resp = requests.get(
+        "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",
+        params={"actor": handle, "limit": 5, "filter": "posts_no_replies"},
+        headers=HEADERS,
+        timeout=10,
+    )
+    resp.raise_for_status()
+    rows = []
+    for item in resp.json().get("feed", []):
+        post = item.get("post", {})
+        uri = post.get("uri", "").strip()
+        text = post.get("record", {}).get("text", "").strip()
+        if uri and len(text) >= 40:
+            rows.append((uri, text[:100], text[:500], f"bsky:{handle}"))
+    return rows
+
+
+# 1. COLLECT RSS & BLUESKY POSTS CONCURRENTLY
 def collect_news(conn):
     with open("sources.json", "r", encoding="utf-8") as f:
         sources = json.load(f)
 
     cur = conn.cursor()
     new_count = 0
+    collected_rows = []
 
-    # Fetch RSS
-    for feed in sources.get("rss_feeds", []):
-        parsed = feedparser.parse(feed["url"])
-        for entry in parsed.entries[:5]:
-            url = entry.get("link", "").strip()
-            title = entry.get("title", "").strip()
-            summary = re.sub("<[^<]+?>", "", entry.get("summary", ""))[:500].strip()
-            if not url or not title:
-                continue
-            cur.execute(
-                """
-                INSERT INTO seen_items (url, title, summary, source)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (url) DO NOTHING
-                """,
-                (url, title, summary, feed["name"]),
-            )
-            new_count += cur.rowcount
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {}
+        for feed in sources.get("rss_feeds", []):
+            futures[pool.submit(fetch_rss_feed, feed)] = f"RSS:{feed['name']}"
+        for handle in sources.get("bsky_accounts", []):
+            futures[pool.submit(fetch_bsky_account, handle)] = f"Bsky:{handle}"
 
-    # Fetch Public Bluesky Feeds (No Auth Needed)
-    for handle in sources.get("bsky_accounts", []):
-        resp = requests.get(
-            "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed",
-            params={"actor": handle, "limit": 5, "filter": "posts_no_replies"},
-            timeout=10,
+        for fut in as_completed(futures):
+            label = futures[fut]
+            try:
+                collected_rows.extend(fut.result())
+            except Exception as exc:
+                print(f"Skipping {label}: {exc}")
+
+    for url, title, summary, source in collected_rows:
+        cur.execute(
+            """
+            INSERT INTO seen_items (url, title, summary, source)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (url) DO NOTHING
+            """,
+            (url, title, summary, source),
         )
-        if resp.status_code != 200:
-            continue
-        for item in resp.json().get("feed", []):
-            post = item.get("post", {})
-            uri = post.get("uri", "").strip()
-            text = post.get("record", {}).get("text", "").strip()
-            if not uri or len(text) < 40:
-                continue
-            cur.execute(
-                """
-                INSERT INTO seen_items (url, title, summary, source)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (url) DO NOTHING
-                """,
-                (uri, text[:100], text[:500], f"bsky:{handle}"),
-            )
-            new_count += cur.rowcount
+        new_count += cur.rowcount
 
     conn.commit()
     print(f"Collected {new_count} new items.")
@@ -83,13 +105,18 @@ def collect_news(conn):
 
 # 2. CHECK TELEGRAM BUTTON CLICKS (STATELESS APPROVAL)
 def process_telegram_approvals(conn):
+    requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/deleteWebhook", timeout=10)
     resp = requests.get(
         f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates",
         params={"allowed_updates": json.dumps(["callback_query"])},
         timeout=10,
     ).json()
 
+    if not resp.get("ok"):
+        raise RuntimeError(f"Telegram getUpdates failed: {resp}")
+
     updates = resp.get("result", [])
+    print(f"Found {len(updates)} pending Telegram callback(s).")
     if not updates:
         return
 
@@ -144,7 +171,10 @@ def process_telegram_approvals(conn):
     if max_update_id:
         requests.get(
             f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates",
-            params={"offset": max_update_id + 1},
+            params={
+                "offset": max_update_id + 1,
+                "allowed_updates": json.dumps(["callback_query"]),
+            },
             timeout=10,
         )
 
