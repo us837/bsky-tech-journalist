@@ -18,7 +18,9 @@ MAX_DRAFTS_PER_RUN = 5  # Stories sent to the model per run; the rest wait for t
 MAX_CANDIDATES = 500  # Newest unprocessed items examined per run
 
 # --- Opinion writing ---
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+# Tried in order: the next model takes over when one is slow, busy or out of quota.
+GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"]
+GEMINI_TIMEOUT = 30  # Seconds to wait for each model
 MAX_ARTICLE_CHARS = 5000  # How much of the article the model gets to read
 JOURNALIST_VOICE = """\
 You are an experienced tech journalist with an engineering background, posting on
@@ -393,7 +395,9 @@ def split_sentences(text: str) -> list[str]:
 
 
 class GeminiError(Exception):
-    pass
+    def __init__(self, message: str, transient: bool):
+        super().__init__(message)
+        self.transient = transient  # Likely to work on a later run
 
 
 def fetch_article_text(story: dict) -> str:
@@ -427,25 +431,42 @@ def fetch_article_text(story: dict) -> str:
     return "\n".join(p for p in paragraphs if len(p) >= 60)[:MAX_ARTICLE_CHARS]
 
 
-def ask_gemini(prompt: str) -> str:
+def _ask_model(model: str, prompt: str) -> str:
     try:
         resp = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             headers={"x-goog-api-key": GEMINI_API_KEY},
             json={
                 "systemInstruction": {"parts": [{"text": JOURNALIST_VOICE}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}},
             },
-            timeout=60,
+            timeout=GEMINI_TIMEOUT,
         )
     except requests.RequestException as exc:
-        raise GeminiError(type(exc).__name__) from None
+        raise GeminiError(f"{model}: {type(exc).__name__}", transient=True) from None
     if not resp.ok:
-        raise GeminiError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+        raise GeminiError(
+            f"{model}: HTTP {resp.status_code}: {resp.text[:300]}",
+            transient=resp.status_code == 429 or resp.status_code >= 500,
+        )
     # No candidates or parts means the model declined this story.
     candidates = resp.json().get("candidates") or [{}]
     parts = candidates[0].get("content", {}).get("parts", [])
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+
+def ask_gemini(prompt: str) -> str:
+    errors = []
+    for model in GEMINI_MODELS:
+        try:
+            return _ask_model(model, prompt)
+        except GeminiError as exc:
+            if not exc.transient:
+                raise
+            print(f"[GEMINI] {exc}")
+            errors.append(str(exc).split(":")[0])
+    raise GeminiError(f"No model available ({', '.join(errors)})", transient=True)
 
 
 def clean_opinion(text: str) -> str:
@@ -629,9 +650,10 @@ def maybe_draft_post(conn) -> dict:
         try:
             post_text = write_opinion_post(story)
         except GeminiError as exc:
-            # Quota, outage or bad key: every other story would fail the same way.
-            print(f"[GEMINI ERROR] {exc}. Remaining stories stay queued.")
-            failed = True
+            # Every other story would fail the same way, so leave them for the next run.
+            # "::warning::" makes GitHub show the message on the run's summary page.
+            print(f"::warning::[GEMINI ERROR] {exc}. Remaining stories stay queued.")
+            failed = not exc.transient
             break
         if post_text is None:
             print(f"[FILTER] No opinion worth posting: {story['title'][:80]!r}")

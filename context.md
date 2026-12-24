@@ -12,7 +12,7 @@ _Last updated: 2026-12-24_
 2. **Collect:** `bot.py` reads RSS feeds and Bluesky accounts into `seen_items` (Neon). Sources are the constants in `bot.py`; `sources.json` is not read.
 3. **Score:** `score_story()` sums keyword weights (title matches count double). Scores <= 0 are filtered at once.
 4. **Deduplicate:** `dedupe_stories()` merges same-story titles (Jaccard >= 0.55 or SequenceMatcher >= 0.70) and compares against drafts from the last 3 days. Coverage by several publishers adds a bonus. Stories below `MIN_SCORE` after the bonus are filtered.
-5. **Write:** `write_opinion_post()` reads the article text and asks Gemini (`GEMINI_MODEL`, REST, no SDK) for an opinion, not a summary. Post = opinion + URL, <= 295 characters. Gemini may answer `SKIP` when there is too little to go on; that story is then dropped. The voice is `JOURNALIST_VOICE`.
+5. **Write:** `write_opinion_post()` reads the article text and asks Gemini (`GEMINI_MODELS`, tried in order; REST, no SDK) for an opinion, not a summary. Post = opinion + URL, <= 295 characters. Gemini may answer `SKIP` when there is too little to go on; that story is then dropped. The voice is `JOURNALIST_VOICE`.
 6. **Queue:** up to `MAX_DRAFTS_PER_RUN` (5) stories are tried per run, best score first. The rest stay unprocessed for later runs. There is no pending-count guard and no daily cap.
 7. **Review:** in Telegram, Approve instantly shows time buttons (Post now, 15 min, 1 hour, 3 hours, next slots, next free slot, other day). One tap on a time schedules in Buffer; there is no confirm step.
 
@@ -21,7 +21,7 @@ Tuning constants (voice, model, keywords, `MIN_SCORE`, limits, thresholds) are a
 ## Behaviour worth knowing
 - Filtered and duplicate items are set to `processed = TRUE`. Duplicates of a story still waiting in the queue are retired only when that story is sent, so it keeps its multi-source bonus.
 - Titles with different version numbers ("Linux 6.12" / "Linux 6.13") are never merged.
-- Each draft is committed separately. If Telegram or Gemini fails, the story is retried next run; the run fails only if errors stopped everything.
+- Each draft is committed separately. If Telegram or Gemini fails, the story is retried next run. Gemini timeouts, rate limits and outages only add a warning to the run; permanent errors (such as a bad key) and Telegram errors fail it if nothing was sent.
 - Both `bot.py` and the Worker send plain text to Telegram, so special characters in posts or URLs are safe.
 - Worker callbacks: `approve`, `back`, `days`, `day:<id>:<offset>` only change the keyboard (no database). `in:<id>:<minutes>`, `at:<id>:<epoch minutes>` and `auto:<id>` schedule. Scheduling first claims the draft (`pending` -> `scheduling`) so a double tap cannot post twice; if Buffer refuses, it returns to `pending` and the error is shown in the message.
 
@@ -41,6 +41,6 @@ Tuning constants (voice, model, keywords, `MIN_SCORE`, limits, thresholds) are a
 - `__pycache__/bot.cpython-313.pyc` is tracked in git although `.gitignore` lists the folder.
 
 ## Next Steps
-1. The Worker has no `GITHUB_PAT` secret (the token was entered as the secret's name), so the 10-minute cron cannot start the pipeline. Revoke that token, delete the misnamed secret, and set `GITHUB_PAT` with a new token.
-2. Merge `stage` into `main`.
+1. Merge `stage` into `main` for the Gemini timeout fix (2 of the first 3 opinion runs failed with `ReadTimeout`).
+2. Decide what to do with the backlog: 86 stories were waiting on 2026-12-24.
 3. Review the first opinion drafts and tune `JOURNALIST_VOICE`, `MIN_SCORE` and the keywords.

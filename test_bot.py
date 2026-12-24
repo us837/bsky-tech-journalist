@@ -121,9 +121,33 @@ class GeminiTests(unittest.TestCase):
     def test_blocked_reply_is_empty(self):
         self.assertEqual(self.ask({"promptFeedback": {"blockReason": "SAFETY"}}), "")
 
-    def test_http_error_raises(self):
-        with self.assertRaises(bot.GeminiError):
-            self.ask({}, ok=False)
+    def ask_in_sequence(self, *outcomes):
+        results = [
+            o if isinstance(o, Exception) else mock.Mock(
+                ok=o == 200,
+                status_code=o,
+                text="",
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Take."}]}}]},
+            )
+            for o in outcomes
+        ]
+        with mock.patch.object(bot.requests, "post", side_effect=results) as self.post:
+            return bot.ask_gemini("prompt")
+
+    def test_second_model_takes_over(self):
+        for problem in (bot.requests.ReadTimeout(), 429, 503):
+            self.assertEqual(self.ask_in_sequence(problem, 200), "Take.")
+            self.assertIn(bot.GEMINI_MODELS[1], self.post.call_args.args[0])
+
+    def test_all_models_busy_is_transient(self):
+        with self.assertRaises(bot.GeminiError) as ctx:
+            self.ask_in_sequence(bot.requests.ReadTimeout(), 429)
+        self.assertTrue(ctx.exception.transient)
+
+    def test_bad_key_is_permanent_and_not_retried(self):
+        with self.assertRaises(bot.GeminiError) as ctx:
+            self.ask_in_sequence(400)
+        self.assertFalse(ctx.exception.transient)
 
 
 class TelegramTests(unittest.TestCase):
