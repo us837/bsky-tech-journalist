@@ -1,5 +1,6 @@
 """Offline tests: no database, Buffer or Gemini access. Run: python -m unittest -v"""
 
+import json
 import unittest
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -266,6 +267,101 @@ class BufferTests(unittest.TestCase):
         window = self.sent()["variables"]["input"]["filter"]["dueAt"]
         self.assertEqual(window["start"], "2026-12-24T18:30:00.000Z")
         self.assertEqual(window["end"], "2026-12-27T18:30:00.000Z")
+
+
+BRIEF = {
+    "metaphor": "A narrow bridge",
+    "left": "Racks",
+    "center": "Bridge",
+    "right": "Lattice",
+    "labels": ["Grid limit", "Latency", "Cache", "Die"],
+    "alt_text": "A bridge between racks and a lattice.",
+}
+
+
+def response(body=None, status=200, text=""):
+    resp = mock.Mock(ok=status < 400, status_code=status, text=text)
+    resp.json.return_value = body
+    return resp
+
+
+def gemini_reply(*parts):
+    return response({"candidates": [{"content": {"parts": list(parts)}}]})
+
+
+class ImageTests(unittest.TestCase):
+    def run_with(self, function, *args, replies):
+        with mock.patch.object(bot.requests, "post", side_effect=replies) as self.post:
+            return function(*args)
+
+    def test_template_is_filled_and_image_returned(self):
+        image = {"inlineData": {"mimeType": "image/png", "data": "aGk="}}
+        result = self.run_with(
+            bot.generate_image,
+            "Take. https://example.com/x",
+            replies=[gemini_reply({"text": json.dumps(BRIEF)}), gemini_reply({"text": "ok"}, image)],
+        )
+        self.assertEqual(result, (b"hi", "image/png", BRIEF["alt_text"]))
+        brief_body, image_body = [c.kwargs["json"] for c in self.post.call_args_list]
+        self.assertNotIn("example.com", brief_body["contents"][0]["parts"][0]["text"])
+        prompt = image_body["contents"][0]["parts"][0]["text"]
+        for expected in ("core tension: A narrow bridge", "Source: Racks", '"GRID LIMIT"', "#080C14"):
+            self.assertIn(expected, prompt)
+        self.assertNotRegex(prompt, r"\{\w+\}|\[(INSERT|DESCRIBE|LABEL)")
+
+    def test_declined_image_is_none(self):
+        replies = [gemini_reply({"text": json.dumps(BRIEF)}), response({"candidates": []})]
+        self.assertIsNone(self.run_with(bot.generate_image, "Take.", replies=replies))
+
+    def test_billing_hint(self):
+        replies = [gemini_reply({"text": json.dumps(BRIEF)}), response(status=429, text="quota")]
+        with self.assertRaisesRegex(bot.GeminiError, "billing"):
+            self.run_with(bot.generate_image, "Take.", replies=replies)
+
+    def test_upload_follows_buffers_protocol(self):
+        asset_id = self.run_with(
+            bot.upload_image, "org1", b"12345", "image/png", replies=[response({"id": "a1"}, 201)]
+        )
+        self.assertEqual(asset_id, "a1")
+        headers = self.post.call_args.kwargs["headers"]
+        self.assertEqual(headers["Upload-Length"], "5")
+        self.assertEqual(
+            headers["Upload-Metadata"], "filename aW1hZ2UucG5n,organizationId b3JnMQ=="
+        )
+
+    def test_missing_upload_permission_is_explained(self):
+        denied = response(status=403, text='{"error": "insufficient_scope"}')
+        with self.assertRaisesRegex(bot.BufferError, "assets:write") as ctx:
+            self.run_with(bot.upload_image, "org1", b"1", "image/png", replies=[denied])
+        self.assertFalse(ctx.exception.transient)
+
+    def edit(self, before, after):
+        with mock.patch.object(
+            bot,
+            "buffer_request",
+            side_effect=[{"post": before}, *({"editPost": {"post": a}} for a in after)],
+        ) as self.request:
+            bot.add_image_to_post("p1", {"image": {"id": "a1"}})
+        return [c.args[1]["input"] for c in self.request.call_args_list[1:]]
+
+    def test_scheduled_post_stays_scheduled(self):
+        state = {"status": "scheduled", "dueAt": "T", "assets": []}
+        (sent,) = self.edit(state, [state])
+        self.assertEqual(sent, {"id": "p1", "assets": [{"image": {"id": "a1"}}]})
+
+    def test_draft_stays_draft(self):
+        state = {"status": "draft", "dueAt": "T", "assets": []}
+        (sent,) = self.edit(state, [state])
+        self.assertIs(sent["saveToDraft"], True)
+
+    def test_post_with_image_or_already_sent_is_left_alone(self):
+        for status, assets in (("draft", [{"id": "own"}]), ("sent", [])):
+            self.assertEqual(self.edit({"status": status, "dueAt": "T", "assets": assets}, []), [])
+
+    def test_accidental_approval_is_undone(self):
+        draft = {"status": "draft", "dueAt": "T", "assets": []}
+        with self.assertRaisesRegex(bot.BufferError, "set back"):
+            self.edit(draft, [{"status": "scheduled", "dueAt": "T"}, draft])
 
 
 if __name__ == "__main__":
