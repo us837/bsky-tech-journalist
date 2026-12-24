@@ -1,4 +1,4 @@
-"""Offline tests: no database or Telegram access. Run: python -m unittest -v"""
+"""Offline tests: no database, Telegram or Gemini access. Run: python -m unittest -v"""
 
 import unittest
 from unittest import mock
@@ -65,71 +65,65 @@ class DedupTests(unittest.TestCase):
         self.assertEqual((selected, len(repeats)), ([], 1))
 
 
-class FormatTests(unittest.TestCase):
-    def check(self, item):
-        post = bot.format_bluesky_post(item)
-        self.assertLessEqual(len(post), 295)
-        self.assertTrue(bot.is_markdown_safe(post), post)
-        return post
+class OpinionTests(unittest.TestCase):
+    def write(self, *replies, **kwargs):
+        with (
+            mock.patch.object(bot, "ask_gemini", side_effect=replies) as self.ask,
+            mock.patch.object(bot, "fetch_article_text", return_value="Body text."),
+        ):
+            return bot.write_opinion_post(story("Rust &amp; Linux", "Summary.", **kwargs))
 
-    def test_template_and_html_cleanup(self):
-        post = self.check(
-            story(
-                "Rust &amp; Linux",
-                "<p>Rust &amp; Linux</p> <b>The U.S. team&#8217;s driver work landed today.</b> More text.",
-            )
-        )
+    def test_post_is_the_opinion_plus_url(self):
         self.assertEqual(
-            post,
-            "[Ars Technica] Rust & Linux\n\n"
-            "The U.S. team’s driver work landed today.\nhttps://example.com/story",
+            self.write("\u201cThis is a mistake. #Rust deserves better. https://spam.com\u201d "),
+            "This is a mistake. Rust deserves better.\n\nhttps://example.com/story",
         )
+        prompt = self.ask.call_args.args[0]
+        for expected in ("Rust & Linux", "Summary.", "Body text."):
+            self.assertIn(expected, prompt)
 
     def test_length_limit_and_intact_url(self):
-        for title_len in (10, 100, 180, 250, 1000):
-            for summary_len in (0, 40, 200, 2000):
-                for url_len in (30, 100, 200):
-                    url = "https://example.com/".ljust(url_len, "x")
-                    for unit in ("word ", "x", "é🚀"):
-                        item = story(
-                            (unit * title_len)[:title_len],
-                            ("Lead " + "text " * summary_len)[:summary_len],
-                            url=url,
-                        )
-                        self.assertTrue(self.check(item).endswith("\n" + url))
+        long = "This sentence is a strong opinion about it. " * 20
+        for url_len in (30, 100, 190):
+            url = "https://example.com/a_b".ljust(url_len, "x")
+            post = self.write(long, long, url=url)
+            self.assertLessEqual(len(post), 295)
+            self.assertTrue(post.endswith("about it.\n\n" + url))
 
-    def test_oversized_url_is_refused(self):
-        with self.assertRaises(ValueError):
-            bot.format_bluesky_post(story("Title", url="https://e.com/" + "x" * 290))
+    def test_too_long_draft_is_rewritten(self):
+        self.assertTrue(self.write("word " * 100, "Short take.").startswith("Short take."))
+        self.assertEqual(self.ask.call_count, 2)
 
-    def test_hn_metadata_never_becomes_the_lead(self):
-        post = self.check(
-            story(
-                "A new compiler",
-                "<p>Article URL: https://a.com</p><p>Comments URL: https://b.com</p>"
-                "<p>Points: 65</p><p># Comments: 14</p>",
-                source="Hacker News",
-            )
-        )
-        self.assertEqual(post, "[Hacker News] A new compiler\nhttps://example.com/story")
+    def test_nothing_to_say(self):
+        self.assertIsNone(self.write("SKIP"))
+        self.assertIsNone(self.write(""))
+        self.assertIsNone(self.write("x" * 400, "x" * 400))
+        self.assertIsNone(self.write("Take.", url="https://e.com/" + "x" * 290))
 
-    def test_bluesky_post_is_not_repeated(self):
-        text = (
-            "Researchers found a flaw in a widely used GPU driver. It affects millions of "
-            "machines around the world and has no patch yet. www.wired.com/story/gpu..."
-        )
-        post = self.check(story(text[:120], text, source="Bluesky (@wired.com)"))
+    def test_sentence_split_keeps_abbreviations(self):
         self.assertEqual(
-            post,
-            "[WIRED] Researchers found a flaw in a widely used GPU driver.\n\n"
-            "It affects millions of machines around the world and has no patch yet.\n"
-            "https://example.com/story",
+            bot.split_sentences("The U.S. Army agreed. Dr. Lee did not."),
+            ["The U.S. Army agreed.", "Dr. Lee did not."],
         )
 
-    def test_unbalanced_markdown_stays_usable_in_worker(self):
-        self.check(story("Fixing malloc_usable size [draft"))
-        post = self.check(story("Rust news", url="https://example.com/a_b"))
-        self.assertTrue(post.endswith("https://example.com/a%5Fb"))
+
+class GeminiTests(unittest.TestCase):
+    def ask(self, body, ok=True):
+        resp = mock.Mock(ok=ok, status_code=200 if ok else 429, text="quota")
+        resp.json.return_value = body
+        with mock.patch.object(bot.requests, "post", return_value=resp):
+            return bot.ask_gemini("prompt")
+
+    def test_reads_text_and_ignores_thoughts(self):
+        parts = [{"text": "hmm", "thought": True}, {"text": "Take."}]
+        self.assertEqual(self.ask({"candidates": [{"content": {"parts": parts}}]}), "Take.")
+
+    def test_blocked_reply_is_empty(self):
+        self.assertEqual(self.ask({"promptFeedback": {"blockReason": "SAFETY"}}), "")
+
+    def test_http_error_raises(self):
+        with self.assertRaises(bot.GeminiError):
+            self.ask({}, ok=False)
 
 
 class TelegramTests(unittest.TestCase):
