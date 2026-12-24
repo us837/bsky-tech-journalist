@@ -1,6 +1,8 @@
-"""Offline tests: no database, Telegram or Gemini access. Run: python -m unittest -v"""
+"""Offline tests: no database, Buffer or Gemini access. Run: python -m unittest -v"""
 
 import unittest
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import bot
@@ -121,24 +123,149 @@ class GeminiTests(unittest.TestCase):
     def test_blocked_reply_is_empty(self):
         self.assertEqual(self.ask({"promptFeedback": {"blockReason": "SAFETY"}}), "")
 
-    def test_http_error_raises(self):
-        with self.assertRaises(bot.GeminiError):
-            self.ask({}, ok=False)
+    def ask_in_sequence(self, *outcomes):
+        results = [
+            o if isinstance(o, Exception) else mock.Mock(
+                ok=o == 200,
+                status_code=o,
+                text="",
+                json=lambda: {"candidates": [{"content": {"parts": [{"text": "Take."}]}}]},
+            )
+            for o in outcomes
+        ]
+        with mock.patch.object(bot.requests, "post", side_effect=results) as self.post:
+            return bot.ask_gemini("prompt")
+
+    def test_second_model_takes_over(self):
+        for problem in (bot.requests.ReadTimeout(), 429, 503):
+            self.assertEqual(self.ask_in_sequence(problem, 200), "Take.")
+            self.assertIn(bot.GEMINI_MODELS[1], self.post.call_args.args[0])
+
+    def test_all_models_busy_is_transient(self):
+        with self.assertRaises(bot.GeminiError) as ctx:
+            self.ask_in_sequence(bot.requests.ReadTimeout(), 429)
+        self.assertTrue(ctx.exception.transient)
+
+    def test_bad_key_is_permanent_and_not_retried(self):
+        with self.assertRaises(bot.GeminiError) as ctx:
+            self.ask_in_sequence(400)
+        self.assertFalse(ctx.exception.transient)
 
 
-class TelegramTests(unittest.TestCase):
-    def test_callback_format(self):
-        with mock.patch.object(bot.requests, "post") as post:
-            bot.send_telegram_draft(42, "text")
-        (row,) = post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
-        self.assertEqual([b["callback_data"] for b in row], ["approve:42", "reject:42"])
+IST = bot.TIMEZONE
 
-    def test_errors_do_not_leak_token(self):
-        error = bot.requests.ConnectionError("https://api.telegram.org/botSECRET/x")
-        with mock.patch.object(bot.requests, "post", side_effect=error):
-            with self.assertRaises(bot.TelegramError) as ctx:
-                bot.send_telegram_draft(1, "text")
-        self.assertNotIn("SECRET", str(ctx.exception))
+
+class ScheduleTests(unittest.TestCase):
+    def fill(self, now, taken=()):
+        """Keep picking times until the schedule is full."""
+        taken = list(taken)
+        while (due := bot.pick_post_time(taken, now)) is not None:
+            self.assertLess(len(taken), 100)
+            taken.append(due)
+        return taken
+
+    def test_full_schedule_follows_every_rule(self):
+        now = datetime(2026, 12, 25, 3, 0, tzinfo=IST)
+        for _ in range(50):
+            picked = self.fill(now)
+            days = Counter(due.astimezone(IST).date().day for due in picked)
+            self.assertEqual(days, {25: 10, 26: 10, 27: 10})
+            # Earlier days fill up before later ones.
+            self.assertEqual([d.day for d in picked], sorted(d.day for d in picked))
+            self.assertTrue(all(8 <= due.hour < 22 for due in picked))
+            ordered = sorted(picked)
+            gaps = [b - a for a, b in zip(ordered, ordered[1:])]
+            self.assertGreaterEqual(min(gaps), timedelta(minutes=20))
+
+    def test_today_leaves_time_to_approve(self):
+        now = datetime(2026, 12, 25, 15, 0, tzinfo=IST)
+        for _ in range(50):
+            today = [d for d in self.fill(now) if d.day == 25]
+            self.assertTrue(0 < len(today) < 10)
+            self.assertGreaterEqual(min(today), now + timedelta(hours=2))
+
+    def test_late_evening_moves_to_tomorrow(self):
+        now = datetime(2026, 12, 25, 21, 0, tzinfo=IST)
+        self.assertEqual(bot.pick_post_time([], now).day, 26)
+
+    def test_times_are_random(self):
+        now = datetime(2026, 12, 25, 3, 0, tzinfo=IST)
+        self.assertGreater(len({bot.pick_post_time([], now) for _ in range(50)}), 10)
+
+    def test_your_own_posts_count_and_utc_dates_convert(self):
+        now = datetime(2026, 12, 25, 3, 0, tzinfo=IST)
+        # Ten posts at 23:00-23:09 IST: outside the window, but still ten that day.
+        own = [datetime(2026, 12, 25, 17, 30 + i, tzinfo=timezone.utc) for i in range(10)]
+        self.assertEqual(bot.pick_post_time(own, now).day, 26)
+
+
+class BufferTests(unittest.TestCase):
+    def call(self, function, *args, replies, ok=True, status=200):
+        responses = [mock.Mock(ok=ok, status_code=status, text="") for _ in replies]
+        for response, reply in zip(responses, replies):
+            response.json.return_value = reply
+        with mock.patch.object(bot.requests, "post", side_effect=responses) as self.post:
+            return function(*args)
+
+    def sent(self, index=0):
+        return self.post.call_args_list[index].kwargs["json"]
+
+    DUE = datetime(2026, 12, 25, 14, 37, tzinfo=IST)
+
+    def test_saves_a_draft_with_its_time(self):
+        reply = {"data": {"createPost": {"post": {"id": "1", "status": "draft"}}}}
+        self.call(bot.create_buffer_draft, "Take.", self.DUE, replies=[reply])
+        sent = self.sent()["variables"]["input"]
+        self.assertIs(sent["saveToDraft"], True)
+        self.assertEqual(sent["dueAt"], "2026-12-25T09:07:00.000Z")
+        self.assertEqual(sent["mode"], "customScheduled")
+
+    def test_anything_but_a_draft_is_deleted(self):
+        replies = [
+            {"data": {"createPost": {"post": {"id": "9", "status": "scheduled"}}}},
+            {"data": {"deletePost": {"__typename": "DeletePostSuccess"}}},
+        ]
+        with self.assertRaises(bot.BufferError):
+            self.call(bot.create_buffer_draft, "Take.", self.DUE, replies=replies)
+        self.assertIn("deletePost", self.sent(1)["query"])
+        self.assertEqual(self.sent(1)["variables"]["input"], {"id": "9"})
+
+    def test_errors_are_classified(self):
+        def error(code):
+            return {"errors": [{"message": "m", "extensions": {"code": code}}]}
+
+        for kwargs, transient in (
+            ({"replies": [error("UNAUTHORIZED")]}, False),
+            ({"replies": [error("RATE_LIMIT_EXCEEDED")]}, True),
+            ({"replies": [{}], "ok": False, "status": 429}, True),
+            ({"replies": [{}], "ok": False, "status": 401}, False),
+        ):
+            with self.assertRaises(bot.BufferError) as ctx:
+                self.call(bot.buffer_request, "q", {}, **kwargs)
+            self.assertIs(ctx.exception.transient, transient)
+
+    def test_reads_every_page(self):
+        def page(due, more):
+            return {
+                "data": {
+                    "posts": {
+                        "edges": [{"node": {"text": "t", "dueAt": due}}],
+                        "pageInfo": {"hasNextPage": more, "endCursor": "c"},
+                    }
+                }
+            }
+
+        posts = self.call(
+            bot.fetch_buffer_posts,
+            "org",
+            self.DUE,
+            replies=[page("2026-12-25T09:07:00.000Z", True), page("2026-12-26T09:07:00Z", False)],
+        )
+        self.assertEqual([p["due"].day for p in posts], [25, 26])
+        self.assertEqual(posts[0]["due"], self.DUE)
+        window = self.sent()["variables"]["input"]["filter"]["dueAt"]
+        self.assertEqual(window["start"], "2026-12-24T18:30:00.000Z")
+        self.assertEqual(window["end"], "2026-12-27T18:30:00.000Z")
 
 
 if __name__ == "__main__":

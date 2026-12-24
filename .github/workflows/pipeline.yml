@@ -2,8 +2,9 @@ name: Tech Journalist Pipeline
 
 on:
   schedule:
-    # Fallback only: the Cloudflare Worker cron dispatches this every 10 minutes.
-    - cron: "3,13,23,33,43,53 * * * *"
+    # Fallback only: the Cloudflare Worker cron dispatches this every 2 hours.
+    # Buffer allows 1,000 API requests per 30 days, so avoid running much more often.
+    - cron: "30 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -34,6 +35,6 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          BUFFER_API_TOKEN: ${{ secrets.BUFFER_API_TOKEN }}
+          BUFFER_BSKY_CHANNEL_ID: ${{ secrets.BUFFER_BSKY_CHANNEL_ID }}
         run: python bot.py
