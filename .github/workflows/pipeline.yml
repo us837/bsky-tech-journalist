@@ -2,11 +2,17 @@ name: Tech Journalist Pipeline
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Fallback only: the Cloudflare Worker cron dispatches this every 10 minutes.
+    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Overlapping runs would read the same queue and send duplicate drafts.
+concurrency:
+  group: pipeline
+  cancel-in-progress: false
 
 jobs:
   run-bot:
@@ -27,10 +33,6 @@ jobs:
       - name: Run bot pipeline
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          BUFFER_API_TOKEN: ${{ secrets.BUFFER_API_TOKEN }}
-          BUFFER_BSKY_CHANNEL_ID: ${{ secrets.BUFFER_BSKY_CHANNEL_ID }}
-          SCHEDULE_TIMEZONE: "Asia/Kolkata"
         run: python bot.py
