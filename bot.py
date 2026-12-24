@@ -1,7 +1,10 @@
 import html
 import os
+import random
 import re
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from zoneinfo import ZoneInfo
 
 import feedparser
 import psycopg2
@@ -10,12 +13,20 @@ import requests
 # --- Configuration ---
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
-TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
+BUFFER_API_TOKEN = os.getenv("BUFFER_API_TOKEN", "").strip()
+BUFFER_BSKY_CHANNEL_ID = os.getenv("BUFFER_BSKY_CHANNEL_ID", "").strip()
 
 MAX_POST_CHARS = 295  # Bluesky's hard limit is 300 graphemes
 MAX_DRAFTS_PER_RUN = 5  # Stories sent to the model per run; the rest wait for the next run
 MAX_CANDIDATES = 500  # Newest unprocessed items examined per run
+
+# --- Posting schedule ---
+TIMEZONE = ZoneInfo("Asia/Kolkata")
+POSTS_PER_DAY = 10
+POST_WINDOW = (8, 22)  # Hours between which posts go out
+DAYS_AHEAD = 3  # Today and the next two days; extra stories wait for room
+APPROVAL_LEAD_HOURS = 2  # Leaves time to approve a draft before it is due
+MAX_STORY_AGE_DAYS = 3  # Stories still waiting after this are dropped as old news
 
 # --- Opinion writing ---
 # Tried in order: the next model takes over when one is slow, busy or out of quota.
@@ -115,7 +126,7 @@ NEGATIVE_KEYWORDS = {
 # --- Deduplication ---
 JACCARD_THRESHOLD = 0.55
 SEQUENCE_THRESHOLD = 0.70
-DEDUP_WINDOW_DAYS = 3  # Compare against drafts created this recently
+DEDUP_WINDOW_DAYS = 7  # Compare against drafts created this recently
 STOPWORDS = frozenset(
     "a an and are as at be by for from has have in into is it its new now of on or "
     "says that the their this to was will with after over hn show".split()
@@ -183,6 +194,9 @@ def ensure_drafts_schema(conn):
             ALTER TABLE drafts
             ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ;
             """
+        )
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
     conn.commit()
 
@@ -521,37 +535,168 @@ def write_opinion_post(story: dict) -> str | None:
     return f"{opinion}\n\n{url}"
 
 
-# --- Telegram ---
-class TelegramError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(f"HTTP {status}: {message}")
-        self.status = status
+# --- Buffer ---
+class BufferError(Exception):
+    def __init__(self, message: str, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient  # Likely to work on a later run
 
 
-def send_telegram_draft(draft_id: int, content: str) -> int | None:
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TG_CHAT_ID,
-        # Plain text: posts and URLs may contain Markdown special characters.
-        "text": f"📝 New Bluesky Draft ({len(content)}/{MAX_POST_CHARS} chars)\n\n{content}",
-        "disable_web_page_preview": False,
-        "reply_markup": {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ Approve", "callback_data": f"approve:{draft_id}"},
-                    {"text": "❌ Reject", "callback_data": f"reject:{draft_id}"},
-                ]
-            ]
+def buffer_request(query: str, variables: dict) -> dict:
+    try:
+        resp = requests.post(
+            "https://api.buffer.com",
+            headers={"Authorization": f"Bearer {BUFFER_API_TOKEN}"},
+            json={"query": query, "variables": variables},
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise BufferError(type(exc).__name__, transient=True) from None
+    if not resp.ok:
+        raise BufferError(
+            f"HTTP {resp.status_code}: {resp.text[:300]}",
+            transient=resp.status_code == 429 or resp.status_code >= 500,
+        )
+    body = resp.json()
+    if body.get("errors"):
+        error = body["errors"][0]
+        code = (error.get("extensions") or {}).get("code")
+        raise BufferError(
+            f"{code}: {error.get('message')}", transient=code == "RATE_LIMIT_EXCEEDED"
+        )
+    return body["data"]
+
+
+def buffer_organization_id(conn) -> str:
+    """Look up the channel's organization once, then reuse it to save API requests."""
+    key = f"buffer_org:{BUFFER_BSKY_CHANNEL_ID}"
+    with conn.cursor() as cur:
+        cur.execute("SELECT value FROM bot_state WHERE key = %s", (key,))
+        row = cur.fetchone()
+        if row:
+            return row[0]
+        data = buffer_request(
+            "query Channel($input: ChannelInput!) { channel(input: $input) { organizationId } }",
+            {"input": {"id": BUFFER_BSKY_CHANNEL_ID}},
+        )
+        organization_id = data["channel"]["organizationId"]
+        cur.execute(
+            "INSERT INTO bot_state (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+            (key, organization_id),
+        )
+    conn.commit()
+    return organization_id
+
+
+def fetch_buffer_posts(organization_id: str, now: datetime) -> list[dict]:
+    """Drafts, scheduled and sent posts due within the days we fill."""
+    start = now.astimezone(TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    variables = {
+        "after": None,
+        "input": {
+            "organizationId": organization_id,
+            "filter": {
+                "channelIds": [BUFFER_BSKY_CHANNEL_ID],
+                "status": ["draft", "needs_approval", "scheduled", "sending", "sent"],
+                "dueAt": {
+                    "start": _iso_utc(start),
+                    "end": _iso_utc(start + timedelta(days=DAYS_AHEAD)),
+                },
+            },
         },
     }
-    # Errors are re-raised without the request URL, which contains the bot token.
-    try:
-        resp = requests.post(url, json=payload, timeout=20)
-    except requests.RequestException as exc:
-        raise TelegramError(0, type(exc).__name__) from None
-    if not resp.ok:
-        raise TelegramError(resp.status_code, resp.text[:200])
-    return resp.json().get("result", {}).get("message_id")
+    posts = []
+    while True:
+        page = buffer_request(
+            """
+            query Posts($after: String, $input: PostsInput!) {
+              posts(first: 50, after: $after, input: $input) {
+                edges { node { text dueAt } }
+                pageInfo { hasNextPage endCursor }
+              }
+            }
+            """,
+            variables,
+        )["posts"]
+        for edge in page["edges"] or []:
+            node = edge["node"]
+            if node["dueAt"]:
+                due = datetime.fromisoformat(node["dueAt"].replace("Z", "+00:00"))
+                posts.append({"text": node["text"], "due": due})
+        if not page["pageInfo"]["hasNextPage"]:
+            return posts
+        variables["after"] = page["pageInfo"]["endCursor"]
+
+
+def create_buffer_draft(text: str, due: datetime):
+    """Save a draft with its posting time set. It publishes only once approved in Buffer."""
+    result = buffer_request(
+        """
+        mutation CreateDraft($input: CreatePostInput!) {
+          createPost(input: $input) {
+            ... on PostActionSuccess { post { id status } }
+            ... on MutationError { message }
+          }
+        }
+        """,
+        {
+            "input": {
+                "channelId": BUFFER_BSKY_CHANNEL_ID,
+                "text": text,
+                "schedulingType": "automatic",
+                "mode": "customScheduled",
+                "dueAt": _iso_utc(due),
+                "saveToDraft": True,
+            }
+        },
+    )["createPost"]
+    post = result.get("post")
+    if not post:
+        raise BufferError(f"Draft refused: {result.get('message')}")
+    if post["status"] != "draft":
+        # It would publish without approval, so take it straight back out.
+        buffer_request(
+            "mutation Delete($input: DeletePostInput!) "
+            "{ deletePost(input: $input) { __typename } }",
+            {"input": {"id": post["id"]}},
+        )
+        raise BufferError(f"Expected a draft but got status {post['status']!r}; post deleted")
+
+
+def _iso_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def pick_post_time(taken: list[datetime], now: datetime) -> datetime | None:
+    """Random time on the earliest day with room, or None if every day is full.
+
+    The posting window is split into POSTS_PER_DAY equal slots holding one post each.
+    Keeping 10 minutes clear of slot edges puts at least 20 minutes between posts.
+    """
+    today = now.astimezone(TIMEZONE).replace(hour=0, minute=0, second=0, microsecond=0)
+    earliest = now + timedelta(hours=APPROVAL_LEAD_HOURS)
+    slot_minutes = (POST_WINDOW[1] - POST_WINDOW[0]) * 60 // POSTS_PER_DAY
+
+    for offset in range(DAYS_AHEAD):
+        day = today + timedelta(days=offset)
+        day_taken = [t for t in taken if t.astimezone(TIMEZONE).date() == day.date()]
+        if len(day_taken) >= POSTS_PER_DAY:
+            continue
+        free_slots = []
+        for index in range(POSTS_PER_DAY):
+            start = day + timedelta(hours=POST_WINDOW[0], minutes=index * slot_minutes)
+            if any(start <= t < start + timedelta(minutes=slot_minutes) for t in day_taken):
+                continue
+            minutes = [
+                moment
+                for minute in range(10, slot_minutes - 9)
+                if (moment := start + timedelta(minutes=minute)) >= earliest
+            ]
+            if minutes:
+                free_slots.append(minutes)
+        if free_slots:
+            return random.choice(random.choice(free_slots))
+    return None
 
 
 # --- Queueing ---
@@ -593,6 +738,20 @@ def recent_draft_titles(conn) -> list[str]:
     return titles
 
 
+def drop_expired(conn) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE seen_items SET processed = TRUE
+            WHERE processed = FALSE AND created_at < NOW() - make_interval(days => %s)
+            """,
+            (MAX_STORY_AGE_DAYS,),
+        )
+        expired = cur.rowcount
+    conn.commit()
+    return expired
+
+
 def mark_processed(conn, stories: list[dict]):
     if stories:
         with conn.cursor() as cur:
@@ -629,7 +788,10 @@ def select_stories(
 
 
 def maybe_draft_post(conn) -> dict:
-    """Queue the best stories to Telegram. Returns counts for the run summary."""
+    """Save the best stories to Buffer as drafts. Returns counts for the run summary."""
+    expired = drop_expired(conn)
+    if expired:
+        print(f"[EXPIRED] Dropped {expired} stories older than {MAX_STORY_AGE_DAYS} days.")
     candidates = fetch_unprocessed(conn)
     selected, repeats, filtered = select_stories(candidates, recent_draft_titles(conn))
     mark_processed(conn, repeats + filtered)
@@ -643,52 +805,64 @@ def maybe_draft_post(conn) -> dict:
     )
 
     queued, deduped, dropped, failed = 0, len(repeats), len(filtered), False
-    for story in selected[:MAX_DRAFTS_PER_RUN]:
-        # Duplicates are retired together with their winner, so a story still waiting
-        # for its turn keeps its multi-source bonus on the next run.
-        group = [story, *story["duplicates"]]
-        try:
-            post_text = write_opinion_post(story)
-        except GeminiError as exc:
-            # Every other story would fail the same way, so leave them for the next run.
-            # "::warning::" makes GitHub show the message on the run's summary page.
-            print(f"::warning::[GEMINI ERROR] {exc}. Remaining stories stay queued.")
-            failed = not exc.transient
-            break
-        if post_text is None:
-            print(f"[FILTER] No opinion worth posting: {story['title'][:80]!r}")
-            mark_processed(conn, group)
-            conn.commit()
-            dropped += len(group)
-            continue
+    try:
+        if selected:  # Buffer's API allowance is small, so only ask when needed
+            now = datetime.now(timezone.utc)
+            buffer_posts = fetch_buffer_posts(buffer_organization_id(conn), now)
+        for story in selected[:MAX_DRAFTS_PER_RUN]:
+            # Duplicates are retired together with their winner, so a story still waiting
+            # for its turn keeps its multi-source bonus on the next run.
+            group = [story, *story["duplicates"]]
+            if any(story["url"] in post["text"] for post in buffer_posts):
+                # A previous run saved it but was cut off before recording that.
+                print(f"[DEDUP] Already in Buffer: {story['title'][:80]!r}")
+                mark_processed(conn, group)
+                conn.commit()
+                deduped += len(group)
+                continue
 
-        try:
+            due = pick_post_time([post["due"] for post in buffer_posts], now)
+            if due is None:
+                print(f"[FULL] All {DAYS_AHEAD} days are full. Remaining stories stay queued.")
+                break
+
+            post_text = write_opinion_post(story)
+            if post_text is None:
+                print(f"[FILTER] No opinion worth posting: {story['title'][:80]!r}")
+                mark_processed(conn, group)
+                conn.commit()
+                dropped += len(group)
+                continue
+
+            create_buffer_draft(post_text, due)
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO drafts (content, status) VALUES (%s, 'pending') RETURNING id",
-                    (post_text,),
+                    """
+                    INSERT INTO drafts (content, status, scheduled_for)
+                    VALUES (%s, 'in_buffer', %s) RETURNING id
+                    """,
+                    (post_text, due),
                 )
                 draft_id = cur.fetchone()[0]
-                tg_msg_id = send_telegram_draft(draft_id, post_text)
-                cur.execute(
-                    "UPDATE drafts SET tg_message_id = %s WHERE id = %s",
-                    (tg_msg_id, draft_id),
-                )
             mark_processed(conn, group)
             conn.commit()
-        except TelegramError as exc:
-            conn.rollback()  # The story stays unprocessed and is retried next run
-            print(f"[TELEGRAM ERROR] {story['title'][:80]!r}: {exc}")
-            failed = True
-            if exc.status == 400:
-                continue  # Specific to this message; the others may still go through
-            break
 
-        queued += 1
-        deduped += len(story["duplicates"])
-        for duplicate in story["duplicates"]:
-            print(f"[DEDUP] {duplicate['title'][:80]!r} merged into draft #{draft_id}")
-        print(f"[QUEUED] Draft #{draft_id} (score={story['score']}) sent to Telegram.")
+            buffer_posts.append({"text": post_text, "due": due})
+            queued += 1
+            deduped += len(story["duplicates"])
+            for duplicate in story["duplicates"]:
+                print(f"[DEDUP] {duplicate['title'][:80]!r} merged into draft #{draft_id}")
+            print(
+                f"[QUEUED] Draft #{draft_id} (score={story['score']}) saved to Buffer for "
+                f"{due.astimezone(TIMEZONE):%a %d %b %H:%M} IST, awaiting approval."
+            )
+    except (GeminiError, BufferError) as exc:
+        # Every other story would fail the same way, so leave them for the next run.
+        # "::warning::" makes GitHub show the message on the run's summary page.
+        conn.rollback()
+        service = "GEMINI" if isinstance(exc, GeminiError) else "BUFFER"
+        print(f"::warning::[{service} ERROR] {exc}. Remaining stories stay queued.")
+        failed = not exc.transient
 
     return {
         "queued": queued,
@@ -701,7 +875,12 @@ def maybe_draft_post(conn) -> dict:
 def main():
     missing = [
         name
-        for name in ("DATABASE_URL", "GEMINI_API_KEY", "TG_BOT_TOKEN", "TG_CHAT_ID")
+        for name in (
+            "DATABASE_URL",
+            "GEMINI_API_KEY",
+            "BUFFER_API_TOKEN",
+            "BUFFER_BSKY_CHANNEL_ID",
+        )
         if not globals()[name]
     ]
     if missing:
@@ -718,9 +897,9 @@ def main():
         f"[SUMMARY] collected={collected}, queued={stats['queued']}, "
         f"deduped={stats['deduped']}, filtered={stats['filtered']}"
     )
-    # Fail visibly if errors kept every story from getting through.
-    if stats["failed"] and not stats["queued"]:
-        raise SystemExit("No drafts could be queued; see errors above.")
+    # Fail visibly on errors that will not fix themselves.
+    if stats["failed"]:
+        raise SystemExit("Stopped by an error that needs attention; see above.")
 
 
 if __name__ == "__main__":
