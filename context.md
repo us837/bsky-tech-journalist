@@ -1,33 +1,44 @@
 # Project Context
 
-## Current State & Branches
-- `main`, `origin/main`, and local `stage` point to `1064b30`. `origin/stage` is behind at `def721c`; local `stage` is 13 commits ahead of its upstream tracking branch.
-- `bot.py` and `.github/workflows/pipeline.yml` are present on `main` and local `stage`.
-- `.gitignore` ignores `tg-buffer-webhook`, `__pycache__/`, and `.env`. The worker directory has no nested `.git` folder.
-- The working tree was clean after the audit. No application source changes were made during the audit; the bytecode cache touched by compilation was restored.
+_Last updated: 2026-12-24_
 
-## Architecture
-- `.github/workflows/pipeline.yml` schedules `bot.py` with `*/15 * * * *` and supports `workflow_dispatch`. It installs `requirements.txt` and supplies the required environment variables from repository secrets.
-- `bot.py` collects RSS and Bluesky items, stores them in Neon PostgreSQL, uses Gemini to generate a Bluesky-length draft, and sends pending drafts to Telegram with `approve:<id>` and `reject:<id>` buttons. Legacy Telegram polling calls were not found.
-- `tg-buffer-webhook` is a Cloudflare Worker that handles Telegram callback queries and schedules approved drafts into Buffer. Its Wrangler config points at `src/index.js`.
+## Branches
+- Work happens on `stage` only; `main` is updated by pull request.
+- GitHub `schedule` events, and the Worker's dispatches (`ref: main` by default), run the code on `main`. Changes on `stage` have no effect in production until merged.
+- `tg-buffer-webhook/` is gitignored: Worker changes exist only on the local machine and in the Cloudflare deployment.
 
-## Known Issues & Findings
-- GitHub reports the workflow as active. Recent scheduled runs were successful, but appeared only every few hours rather than at the configured 15-minute cadence.
-- A green run does not establish that a Telegram message was sent. `maybe_draft_post()` can return early when the daily draft cap (10, Asia/Kolkata) is reached, at least 3 drafts are pending, or no unprocessed stories are available.
-- Anonymous GitHub API access provided run and job-step status, but run-log downloads returned HTTP 403. The latest job's setup, dependency installation, and bot steps all reported success; `[SKIP]` output could not be verified.
-- Local `DATABASE_URL`, `GEMINI_API_KEY`, `TG_BOT_TOKEN`, and `TG_CHAT_ID` were unavailable. Neon counts and Telegram `getMe` / `getWebhookInfo` were therefore not checked. No credentials or raw secret values were requested or printed.
-- `python3 -m py_compile bot.py` passed. Static inspection found no `deleteWebhook` or `getUpdates` calls. Workflow and bot environment names match; the configured Gemini model and RSS feeds are present.
-- `node --check tg-buffer-webhook/src/index.js` passed. The initial `npm test` attempt was run at the repository root, where no test script exists. Running `npx vitest run` from the worker directory prompted to install a Vitest version different from the declared one; installation was declined, so tests remain unrun. The existing worker test expects `Hello World!`, while the worker responds `OK`, so that expectation appears stale.
-- Initial Telegram callback actions match between `bot.py` and the Worker. The Worker compares the callback sender ID with its configured chat ID; this can ignore callbacks in group chats where sender and chat IDs differ.
+## Architecture (no AI API)
+1. **Trigger:** the Worker's `scheduled()` handler (cron `*/10 * * * *`) calls GitHub `workflow_dispatch` for `pipeline.yml`. The workflow's own `schedule` (`3,13,23,33,43,53 * * * *`) is a fallback. A `concurrency` group stops overlapping runs from drafting the same stories twice.
+2. **Collect:** `bot.py` reads RSS feeds and Bluesky accounts into `seen_items` (Neon). Sources are the constants in `bot.py`; `sources.json` is not read.
+3. **Score:** `score_story()` sums keyword weights (title matches count double). Scores <= 0 are filtered at once.
+4. **Deduplicate:** `dedupe_stories()` merges same-story titles (Jaccard >= 0.55 or SequenceMatcher >= 0.70) and compares against drafts from the last 3 days. Coverage by several publishers adds a bonus. Stories below `MIN_SCORE` after the bonus are filtered.
+5. **Format:** `format_bluesky_post()` builds `[Source] Title`, an optional lead sentence, and the URL, always <= 295 characters.
+6. **Queue:** up to `MAX_DRAFTS_PER_RUN` (5) drafts go to Telegram, best score first. The rest stay unprocessed for later runs. There is no pending-count guard and no daily cap.
+7. **Review:** the Worker's `fetch()` handler processes the buttons and schedules approved posts in Buffer.
 
-## Findings From Your Own Chat History
-- The first audit found the pipeline files only on `stage`; current refs now show the files on `main`, with local `stage` at the same commit as `main`. The old default-branch diagnosis is resolved; `origin/stage` is the ref that is now behind.
-- No database or Telegram live checks were completed because local environment variables were absent. No bot run was performed, avoiding accidental live draft delivery.
-- Wrangler configuration and Worker callback handling were inspected. No obvious Wrangler syntax/configuration issue or initial approve/reject callback mismatch was found.
-- No webhook/Worker changes, database edits, or application code edits were made in this session. No-AI drafting has not been implemented.
+Tuning constants (keywords, `MIN_SCORE`, limits, thresholds) are at the top of `bot.py`.
 
-## Immediate Next Steps
-1. Inspect the latest `pipeline.yml` run logs in an authenticated GitHub session. Check for `[SKIP]`, collection counts, `[DRAFTED]`, and delivery/API errors; share only sanitized lines.
-2. With credentials available locally and securely, query Neon for total and unprocessed `seen_items`, draft counts by status, and drafts created today in `Asia/Kolkata`. Check Telegram `getMe` and `getWebhookInfo`, reporting only `ok`, whether a webhook URL is configured, `pending_update_count`, and a redacted `last_error_message`.
-3. Decide whether pending drafts should continue blocking new drafts at `>= 3`, and whether/how to drain the pending backlog. Confirm the DB counts and latest run skip reason before changing queue behavior.
-4. After the queue check, transition to deterministic drafting without an AI API: score and deduplicate candidate stories, then use extractive or template-based formatting. Keep the existing human-review step unless intentionally changed.
+## Behaviour worth knowing
+- Filtered and duplicate items are set to `processed = TRUE`. Duplicates of a story still waiting in the queue are retired only when that story is sent, so it keeps its multi-source bonus.
+- Titles with different version numbers ("Linux 6.12" / "Linux 6.13") are never merged.
+- Each draft is committed separately. If Telegram fails, that draft is rolled back and retried next run; the run fails only if nothing could be sent.
+- `bot.py` sends plain text to Telegram, but the Worker edits messages with `parse_mode: "Markdown"`. An unclosed `_`, `*`, `` ` `` or `[` would make Telegram reject the edit and leave Approve unresponsive. `format_bluesky_post()` avoids this by cleaning the text and, only if still needed, percent-encoding the character in the URL (`_` -> `%5F`, an equivalent link).
+
+## Secrets
+- GitHub Actions: `DATABASE_URL`, `TG_BOT_TOKEN`, `TG_CHAT_ID`. (`GEMINI_API_KEY` and the `BUFFER_*` secrets are no longer used by the workflow.)
+- Worker: existing secrets plus `GITHUB_PAT` (fine-grained, this repository only, Actions: Read and write). Optional overrides: `GITHUB_REPO`, `GITHUB_WORKFLOW`, `GITHUB_REF`.
+
+## Testing
+- `python -m unittest -v` runs `test_bot.py` offline (needs `requirements.txt` installed).
+- On 2026-12-24 the pipeline was also run against live feeds and a temporary local Postgres with Telegram stubbed, and `scheduled()` with GitHub stubbed. It has not been run against Neon, Telegram or GitHub's dispatch API.
+
+## Known Issues
+- The Worker accepts callbacks only when the sender's ID equals `TG_CHAT_ID`, so group chats do not work.
+- The Worker's `test/index.spec.js` still expects `Hello World!` and is stale.
+- `README.md` still describes the Gemini design and an older polling flow.
+- `__pycache__/bot.cpython-313.pyc` is tracked in git although `.gitignore` lists the folder.
+
+## Next Steps
+1. Set `GITHUB_PAT` and deploy the Worker.
+2. Merge `stage` into `main`.
+3. Check the first run's `[SUMMARY]` line and tune `MIN_SCORE` / keywords. Old unprocessed `seen_items` are also candidates, so the first runs may send older stories.
