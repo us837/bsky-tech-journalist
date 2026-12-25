@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Kuffer</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <form id="login" hidden>
+    <h1>Kuffer</h1>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button class="primary">Sign in</button>
+    <p id="login-error" class="error" role="alert"></p>
+  </form>
+
+  <div id="app" hidden>
+    <header>
+      <h1>Kuffer</h1>
+      <nav id="tabs" aria-label="Posts"></nav>
+      <button id="new" class="primary">New post</button>
+      <button id="logout" class="quiet">Sign out</button>
+    </header>
+    <main id="posts"></main>
+  </div>
+
+  <dialog id="compose" aria-labelledby="compose-title">
+    <form>
+      <h2 id="compose-title">New post</h2>
+      <textarea aria-label="Post text" rows="6" required></textarea>
+      <p>Saved as a draft for one hour from now. You can change the time and add an image next.</p>
+      <div class="actions">
+        <button class="primary">Save draft</button>
+        <button type="button" id="compose-cancel">Cancel</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" role="status" hidden><span></span><button hidden></button></div>
+
+  <template id="card">
+    <article class="card">
+      <div class="when">
+        <input type="datetime-local" aria-label="Posting time, India time">
+        <p class="state"></p>
+      </div>
+      <div class="content">
+        <textarea aria-label="Post text" rows="3"></textarea>
+        <p class="count"></p>
+        <p class="error" hidden></p>
+        <div class="actions"></div>
+      </div>
+      <figure>
+        <img hidden loading="lazy">
+        <p class="no-image" hidden></p>
+        <div class="image-actions"></div>
+      </figure>
+    </article>
+  </template>
+</body>
+</html>

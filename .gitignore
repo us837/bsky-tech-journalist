@@ -1,3 +1,6 @@
 tg-buffer-webhook
 __pycache__/
 .env
+node_modules/
+.wrangler/
+.dev.vars

@@ -1,5 +1,6 @@
 import base64
 import html
+import io
 import json
 import os
 import random
@@ -11,10 +12,14 @@ from zoneinfo import ZoneInfo
 import feedparser
 import psycopg2
 import requests
+from PIL import Image
 
 # --- Configuration ---
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+KUFFER_URL = os.getenv("KUFFER_URL", "").strip().rstrip("/")
+KUFFER_API_TOKEN = os.getenv("KUFFER_API_TOKEN", "").strip()
+# Only for moving old drafts out of Buffer once; can be removed afterwards.
 BUFFER_API_TOKEN = os.getenv("BUFFER_API_TOKEN", "").strip()
 BUFFER_BSKY_CHANNEL_ID = os.getenv("BUFFER_BSKY_CHANNEL_ID", "").strip()
 
@@ -63,6 +68,7 @@ IMAGE_MODEL = "gemini-nano-banana-2.1"  # Paid: about $0.034 per 1K image
 IMAGE_SIZE = "1K"
 IMAGE_TIMEOUT = 120
 IMAGE_BACKFILL_PER_RUN = 10  # Existing posts given an image per run
+MAX_IMAGE_BYTES = 950_000  # Kuffer accepts up to 1 MB
 IMAGE_LEAD_MINUTES = 30  # Leave posts alone when they are this close to going out
 
 # Turns a post into the details that fill IMAGE_PROMPT.
@@ -245,8 +251,6 @@ def ensure_drafts_schema(conn):
         cur.execute(
             "CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
-        # NULL: still needs an image. 'done': has one. 'none': the model declined.
-        cur.execute("ALTER TABLE drafts ADD COLUMN IF NOT EXISTS image_status TEXT")
     conn.commit()
 
 
@@ -644,7 +648,108 @@ def generate_image(post_text: str) -> tuple[bytes, str, str] | None:
     return None
 
 
-# --- Buffer ---
+def to_jpeg(data: bytes) -> tuple[bytes, int, int]:
+    """Shrink an image to what Kuffer and Bluesky accept. Returns it with its size."""
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    while True:
+        for quality in (92, 85, 75):
+            out = io.BytesIO()
+            image.save(out, "JPEG", quality=quality, optimize=True)
+            if out.tell() <= MAX_IMAGE_BYTES:
+                return out.getvalue(), image.width, image.height
+        image = image.resize((image.width * 3 // 4, image.height * 3 // 4))
+
+
+# --- Kuffer ---
+class KufferError(Exception):
+    def __init__(self, message: str, transient: bool = False, status: int | None = None):
+        super().__init__(message)
+        self.transient = transient  # Likely to work on a later run
+        self.status = status
+
+
+def kuffer_request(method: str, path: str, **kwargs) -> dict:
+    headers = {"Authorization": f"Bearer {KUFFER_API_TOKEN}", **kwargs.pop("headers", {})}
+    try:
+        resp = requests.request(
+            method, f"{KUFFER_URL}/api/{path}", headers=headers, timeout=30, **kwargs
+        )
+        body = resp.json()
+    except ValueError:
+        body = {}
+    except requests.RequestException as exc:
+        raise KufferError(type(exc).__name__, transient=True) from None
+    if not resp.ok:
+        raise KufferError(
+            f"HTTP {resp.status_code}: {body.get('error', 'no details')}",
+            transient=resp.status_code == 429 or resp.status_code >= 500,
+            status=resp.status_code,
+        )
+    if not body:
+        raise KufferError("KUFFER_URL did not answer like Kuffer; check the address")
+    return body
+
+
+def _with_due(post: dict) -> dict:
+    return {**post, "due": datetime.fromisoformat(post["dueAt"])}
+
+
+def fetch_kuffer_posts() -> list[dict]:
+    return [_with_due(post) for post in kuffer_request("GET", "posts")["posts"]]
+
+
+def create_kuffer_post(
+    key: str, text: str, due: datetime, status: str = "draft", image_status: str = "needed"
+) -> dict:
+    """Save a draft with its posting time set. It publishes only once approved in Kuffer.
+
+    Sending the same key again returns the existing post instead of adding another.
+    """
+    post = kuffer_request(
+        "POST",
+        "posts",
+        json={
+            "key": key,
+            "text": text,
+            "dueAt": due.isoformat(),
+            "status": status,
+            "imageStatus": image_status,
+        },
+    )["post"]
+    return _with_due(post)
+
+
+def save_image(post_id: int, data: bytes | None, alt_text: str = "") -> bool:
+    """Attach an image; None records that the model declined. False if no longer wanted."""
+    params, body = {}, b""
+    if data:
+        body, width, height = to_jpeg(data)
+        params = {"width": width, "height": height, "alt": alt_text}
+    try:
+        kuffer_request(
+            "PUT",
+            f"posts/{post_id}/image",
+            params=params,
+            data=body,
+            headers={"Content-Type": "image/jpeg"},
+        )
+    except KufferError as exc:
+        if exc.status in (404, 409):  # Posted, deleted or given a picture by hand meanwhile
+            return False
+        raise
+    return bool(data)
+
+
+def draw_image(post: dict) -> bool:
+    image = generate_image(post["text"])
+    if image is None:
+        save_image(post["id"], None)
+        return False
+    data, _, alt_text = image
+    return save_image(post["id"], data, alt_text)
+
+
+# --- One-time move from Buffer ---
 class BufferError(Exception):
     def __init__(self, message: str, transient: bool = False):
         super().__init__(message)
@@ -720,7 +825,9 @@ def fetch_buffer_posts(organization_id: str, now: datetime) -> list[dict]:
             """
             query Posts($after: String, $input: PostsInput!) {
               posts(first: 50, after: $after, input: $input) {
-                edges { node { id status text dueAt assets { id } } }
+                edges { node { id status text dueAt assets {
+                  source ... on ImageAsset { image { altText } }
+                } } }
                 pageInfo { hasNextPage endCursor }
               }
             }
@@ -737,123 +844,49 @@ def fetch_buffer_posts(organization_id: str, now: datetime) -> list[dict]:
         variables["after"] = page["pageInfo"]["endCursor"]
 
 
-def upload_image(organization_id: str, data: bytes, mime_type: str) -> str:
-    """Store an image in Buffer and return its asset ID."""
-    extension = {"image/png": "png", "image/webp": "webp"}.get(mime_type, "jpg")
-    metadata = {"filename": f"image.{extension}", "organizationId": organization_id}
-    try:
-        resp = requests.post(
-            "https://uploads.buffer.com/uploads",
-            headers={
-                "Authorization": f"Bearer {BUFFER_API_TOKEN}",
-                "Tus-Resumable": "1.0.0",
-                "Content-Type": "application/offset+octet-stream",
-                "Upload-Metadata": ",".join(
-                    f"{key} {base64.b64encode(value.encode()).decode()}"
-                    for key, value in metadata.items()
-                ),
-                "Upload-Length": str(len(data)),
-            },
-            data=data,
-            timeout=60,
+def import_from_buffer(conn):
+    """Copy Buffer's drafts into Kuffer once. Approved posts stay in Buffer, which posts them.
+
+    Nothing in Buffer is changed or deleted.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM bot_state WHERE key = 'buffer_imported'")
+        if cur.fetchone() or not (BUFFER_API_TOKEN and BUFFER_BSKY_CHANNEL_ID):
+            return
+    now = datetime.now(timezone.utc)
+    drafts = 0
+    for old in fetch_buffer_posts(buffer_organization_id(conn), now):
+        text = old["text"] or ""
+        links = re.findall(r"https?://\S+", text)
+        key = links[-1] if links else f"buffer:{old['id']}"
+        if old["status"] != "draft":
+            # Kuffer only shows these, so their times stay taken.
+            create_kuffer_post(key, text, old["due"], "in_buffer", "none")
+            continue
+        try:
+            post = create_kuffer_post(key, text, old["due"])
+        except KufferError as exc:
+            if exc.status != 400:
+                raise
+            print(f"::warning::[IMPORT] Left in Buffer: {text[:60]!r} ({exc})")
+            continue
+        drafts += 1
+        picture = next((asset for asset in old["assets"] if asset.get("source")), None)
+        if picture and post["imageStatus"] == "needed":
+            try:
+                resp = requests.get(picture["source"], timeout=30)
+                resp.raise_for_status()
+                alt_text = (picture.get("image") or {}).get("altText") or ""
+                save_image(post["id"], resp.content, alt_text)
+            except (requests.RequestException, OSError) as exc:
+                print(f"[IMPORT] Image not copied, a new one will be drawn: {type(exc).__name__}")
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO bot_state (key, value) VALUES ('buffer_imported', %s)",
+            (now.isoformat(),),
         )
-    except requests.RequestException as exc:
-        raise BufferError(f"Image upload: {type(exc).__name__}", transient=True) from None
-    if resp.status_code == 403 and "insufficient_scope" in resp.text:
-        raise BufferError(
-            "The Buffer API key cannot upload images. Create a new key with the "
-            "assets:write scope and update BUFFER_API_TOKEN"
-        )
-    if not resp.ok:
-        raise BufferError(
-            f"Image upload: HTTP {resp.status_code}: {resp.text[:300]}",
-            transient=resp.status_code == 429 or resp.status_code >= 500,
-        )
-    return resp.json()["id"]
-
-
-def make_image_asset(organization_id: str, post_text: str) -> dict | None:
-    """Generate and upload an image, ready to attach. None if the model declined."""
-    image = generate_image(post_text)
-    if image is None:
-        return None
-    data, mime_type, alt_text = image
-    asset_id = upload_image(organization_id, data, mime_type)
-    return {"image": {"id": asset_id, "metadata": {"altText": alt_text}}}
-
-
-def edit_buffer_post(changes: dict) -> dict:
-    result = buffer_request(
-        """
-        mutation Edit($input: EditPostInput!) {
-          editPost(input: $input) {
-            ... on PostActionSuccess { post { id status dueAt } }
-            ... on MutationError { message }
-          }
-        }
-        """,
-        {"input": changes},
-    )["editPost"]
-    if not result.get("post"):
-        raise BufferError(f"Edit refused: {result.get('message')}")
-    return result["post"]
-
-
-def add_image_to_post(post_id: str, asset: dict):
-    """Attach an image, leaving text, time and approval as they are."""
-    # Read it again: it may have been approved or edited while the image was drawn.
-    before = buffer_request(
-        "query Post($input: PostInput!) "
-        "{ post(input: $input) { status dueAt assets { id } } }",
-        {"input": {"id": post_id}},
-    )["post"]
-    if before["assets"] or before["status"] not in ("draft", "scheduled"):
-        return
-    changes = {"id": post_id, "assets": [asset]}
-    if before["status"] == "draft":
-        changes["saveToDraft"] = True
-    after = edit_buffer_post(changes)
-    if before["status"] == "draft" and after["status"] != "draft":
-        edit_buffer_post({"id": post_id, "saveToDraft": True})
-        raise BufferError("Adding an image approved a draft; it was set back to draft")
-    if (after["status"], after["dueAt"]) != (before["status"], before["dueAt"]):
-        raise BufferError(f"Adding an image changed post {post_id}; check it in Buffer")
-
-
-def create_buffer_draft(text: str, due: datetime, asset: dict | None = None):
-    """Save a draft with its posting time set. It publishes only once approved in Buffer."""
-    result = buffer_request(
-        """
-        mutation CreateDraft($input: CreatePostInput!) {
-          createPost(input: $input) {
-            ... on PostActionSuccess { post { id status } }
-            ... on MutationError { message }
-          }
-        }
-        """,
-        {
-            "input": {
-                "channelId": BUFFER_BSKY_CHANNEL_ID,
-                "text": text,
-                "schedulingType": "automatic",
-                "mode": "customScheduled",
-                "dueAt": _iso_utc(due),
-                "saveToDraft": True,
-                "assets": [asset] if asset else [],
-            }
-        },
-    )["createPost"]
-    post = result.get("post")
-    if not post:
-        raise BufferError(f"Draft refused: {result.get('message')}")
-    if post["status"] != "draft":
-        # It would publish without approval, so take it straight back out.
-        buffer_request(
-            "mutation Delete($input: DeletePostInput!) "
-            "{ deletePost(input: $input) { __typename } }",
-            {"input": {"id": post["id"]}},
-        )
-        raise BufferError(f"Expected a draft but got status {post['status']!r}; post deleted")
+    conn.commit()
+    print(f"[IMPORT] Copied {drafts} drafts from Buffer. Approve them in Kuffer from now on.")
 
 
 def _iso_utc(moment: datetime) -> str:
@@ -980,67 +1013,34 @@ def select_stories(
     return selected, repeats, filtered
 
 
-def drafts_without_image(conn) -> list[tuple[int, str]]:
-    """ID and article URL of upcoming posts that still need an image."""
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT id, content FROM drafts
-            WHERE image_status IS NULL
-              AND status IN ('in_buffer', 'scheduled')
-              AND scheduled_for > NOW()
-            ORDER BY scheduled_for
-            """
-        )
-        rows = cur.fetchall()
-    links = [(draft_id, re.findall(r"https?://\S+", content)) for draft_id, content in rows]
-    return [(draft_id, urls[-1]) for draft_id, urls in links if urls]
-
-
-def set_image_status(conn, draft_id: int, status: str):
-    with conn.cursor() as cur:
-        cur.execute("UPDATE drafts SET image_status = %s WHERE id = %s", (status, draft_id))
-    conn.commit()
-
-
-def add_missing_images(
-    conn, organization_id: str, buffer_posts: list[dict], waiting: list[tuple[int, str]]
-) -> int:
-    """Give existing posts an image, soonest first."""
+def add_missing_images(kuffer_posts: list[dict]) -> int:
+    """Draw images for upcoming posts that still need one, soonest first."""
     added = 0
     not_before = datetime.now(timezone.utc) + timedelta(minutes=IMAGE_LEAD_MINUTES)
-    for draft_id, url in waiting:
+    for post in sorted(kuffer_posts, key=lambda p: p["due"]):
         if added >= IMAGE_BACKFILL_PER_RUN:
             break
-        post = next((p for p in buffer_posts if url in (p["text"] or "")), None)
-        if post is None or post["due"] < not_before:
-            continue
-        if post["assets"]:
-            set_image_status(conn, draft_id, "done")
-            continue
-        if post["status"] not in ("draft", "scheduled"):
-            continue
-        asset = make_image_asset(organization_id, post["text"])
-        if asset is None:
-            set_image_status(conn, draft_id, "none")
-            continue
-        add_image_to_post(post["id"], asset)
-        set_image_status(conn, draft_id, "done")
-        added += 1
-        print(f"[IMAGE] Added to existing draft #{draft_id} ({post['status']}).")
+        if (
+            post["imageStatus"] == "needed"
+            and post["status"] in ("draft", "scheduled")
+            and post["due"] >= not_before
+            and draw_image(post)
+        ):
+            added += 1
+            print(f"[IMAGE] Added to post #{post['id']} ({post['status']}).")
     return added
 
 
 def report_error(exc: Exception, consequence: str) -> bool:
     """Log a service error. Returns whether it needs someone's attention."""
     # "::warning::" makes GitHub show the message on the run's summary page.
-    service = "GEMINI" if isinstance(exc, GeminiError) else "BUFFER"
+    service = type(exc).__name__.removesuffix("Error").upper()
     print(f"::warning::[{service} ERROR] {exc}. {consequence}")
     return not exc.transient
 
 
 def maybe_draft_post(conn) -> dict:
-    """Save the best stories to Buffer as drafts. Returns counts for the run summary."""
+    """Save the best stories to Kuffer as drafts. Returns counts for the run summary."""
     expired = drop_expired(conn)
     if expired:
         print(f"[EXPIRED] Dropped {expired} stories older than {MAX_STORY_AGE_DAYS} days.")
@@ -1057,26 +1057,24 @@ def maybe_draft_post(conn) -> dict:
     )
 
     queued, deduped, dropped, failed = 0, len(repeats), len(filtered), False
-    images, images_ok = 0, True
-    waiting_for_image = drafts_without_image(conn)
+    images = 0
     try:
-        if selected or waiting_for_image:  # Buffer's API allowance is small
-            now = datetime.now(timezone.utc)
-            organization_id = buffer_organization_id(conn)
-            buffer_posts = fetch_buffer_posts(organization_id, now)
+        import_from_buffer(conn)
+        now = datetime.now(timezone.utc)
+        kuffer_posts = fetch_kuffer_posts()
         for story in selected[:MAX_DRAFTS_PER_RUN]:
             # Duplicates are retired together with their winner, so a story still waiting
             # for its turn keeps its multi-source bonus on the next run.
             group = [story, *story["duplicates"]]
-            if any(story["url"] in (post["text"] or "") for post in buffer_posts):
+            if any(story["url"] == post["key"] for post in kuffer_posts):
                 # A previous run saved it but was cut off before recording that.
-                print(f"[DEDUP] Already in Buffer: {story['title'][:80]!r}")
+                print(f"[DEDUP] Already in Kuffer: {story['title'][:80]!r}")
                 mark_processed(conn, group)
                 conn.commit()
                 deduped += len(group)
                 continue
 
-            due = pick_post_time([post["due"] for post in buffer_posts], now)
+            due = pick_post_time([post["due"] for post in kuffer_posts], now)
             if due is None:
                 print(f"[FULL] All {DAYS_AHEAD} days are full. Remaining stories stay queued.")
                 break
@@ -1089,50 +1087,28 @@ def maybe_draft_post(conn) -> dict:
                 dropped += len(group)
                 continue
 
-            # A post without an image beats no post: later runs try the image again.
-            asset, image_status = None, None
-            if images_ok:
-                try:
-                    asset = make_image_asset(organization_id, post_text)
-                    image_status = "done" if asset else "none"
-                except (GeminiError, BufferError) as exc:
-                    images_ok = False  # Don't pay for more images that may fail too
-                    failed |= report_error(exc, "Posts are saved without images for now.")
-            try:
-                create_buffer_draft(post_text, due, asset)
-            except BufferError as exc:
-                if not asset or exc.transient:
-                    raise
-                images_ok, asset, image_status = False, None, None
-                failed |= report_error(exc, "Retrying without the image.")
-                create_buffer_draft(post_text, due)
-            images += bool(asset)
+            post = create_kuffer_post(story["url"], post_text, due)
             with conn.cursor() as cur:
+                # History for deduplication; Kuffer holds the post itself.
                 cur.execute(
-                    """
-                    INSERT INTO drafts (content, status, scheduled_for, image_status)
-                    VALUES (%s, 'in_buffer', %s, %s) RETURNING id
-                    """,
-                    (post_text, due, image_status),
+                    "INSERT INTO drafts (content, status, scheduled_for) VALUES (%s, 'in_kuffer', %s)",
+                    (post_text, due),
                 )
-                draft_id = cur.fetchone()[0]
             mark_processed(conn, group)
             conn.commit()
 
-            # No ID needed: only times and links of new posts are used from here on.
-            buffer_posts.append({"text": post_text, "due": due})
+            kuffer_posts.append(post)
             queued += 1
             deduped += len(story["duplicates"])
             for duplicate in story["duplicates"]:
-                print(f"[DEDUP] {duplicate['title'][:80]!r} merged into draft #{draft_id}")
+                print(f"[DEDUP] {duplicate['title'][:80]!r} merged into post #{post['id']}")
             print(
-                f"[QUEUED] Draft #{draft_id} (score={story['score']}) saved to Buffer for "
-                f"{due.astimezone(TIMEZONE):%a %d %b %H:%M} IST, "
-                f"{'with' if asset else 'without'} image, awaiting approval."
+                f"[QUEUED] Post #{post['id']} (score={story['score']}) saved to Kuffer for "
+                f"{due.astimezone(TIMEZONE):%a %d %b %H:%M} IST, awaiting approval."
             )
-        if waiting_for_image and images_ok:
-            images += add_missing_images(conn, organization_id, buffer_posts, waiting_for_image)
-    except (GeminiError, BufferError) as exc:
+        # Last, so that an image problem never holds up the posts.
+        images = add_missing_images(kuffer_posts)
+    except (GeminiError, KufferError, BufferError) as exc:
         # Everything else would fail the same way, so leave it for the next run.
         conn.rollback()
         failed |= report_error(exc, "Remaining work waits for the next run.")
@@ -1152,8 +1128,8 @@ def main():
         for name in (
             "DATABASE_URL",
             "GEMINI_API_KEY",
-            "BUFFER_API_TOKEN",
-            "BUFFER_BSKY_CHANNEL_ID",
+            "KUFFER_URL",
+            "KUFFER_API_TOKEN",
         )
         if not globals()[name]
     ]
