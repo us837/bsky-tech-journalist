@@ -1,10 +1,13 @@
-"""Offline tests: no database, Buffer or Gemini access. Run: python -m unittest -v"""
+"""Offline tests: no database, Kuffer or Gemini access. Run: python -m unittest -v"""
 
+import io
 import json
 import unittest
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from unittest import mock
+
+from PIL import Image
 
 import bot
 
@@ -200,73 +203,70 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(bot.pick_post_time(own, now).day, 26)
 
 
-class BufferTests(unittest.TestCase):
-    def call(self, function, *args, replies, ok=True, status=200):
-        responses = [mock.Mock(ok=ok, status_code=status, text="") for _ in replies]
-        for response, reply in zip(responses, replies):
-            response.json.return_value = reply
-        with mock.patch.object(bot.requests, "post", side_effect=responses) as self.post:
+DUE = datetime(2026, 12, 25, 14, 37, tzinfo=IST)
+
+
+def kuffer_post(**changes):
+    return {
+        "id": 7,
+        "key": "k",
+        "text": "Take.",
+        "status": "draft",
+        "dueAt": "2026-12-25T09:07:00.000Z",
+        "imageStatus": "needed",
+    } | changes
+
+
+class KufferTests(unittest.TestCase):
+    def call(self, function, *args, reply):
+        effect = {"side_effect": reply} if isinstance(reply, Exception) else {"return_value": reply}
+        with mock.patch.object(bot.requests, "request", **effect) as self.request:
             return function(*args)
 
-    def sent(self, index=0):
-        return self.post.call_args_list[index].kwargs["json"]
-
-    DUE = datetime(2026, 12, 25, 14, 37, tzinfo=IST)
-
     def test_saves_a_draft_with_its_time(self):
-        reply = {"data": {"createPost": {"post": {"id": "1", "status": "draft"}}}}
-        self.call(bot.create_buffer_draft, "Take.", self.DUE, replies=[reply])
-        sent = self.sent()["variables"]["input"]
-        self.assertIs(sent["saveToDraft"], True)
-        self.assertEqual(sent["dueAt"], "2026-12-25T09:07:00.000Z")
-        self.assertEqual(sent["mode"], "customScheduled")
-
-    def test_anything_but_a_draft_is_deleted(self):
-        replies = [
-            {"data": {"createPost": {"post": {"id": "9", "status": "scheduled"}}}},
-            {"data": {"deletePost": {"__typename": "DeletePostSuccess"}}},
-        ]
-        with self.assertRaises(bot.BufferError):
-            self.call(bot.create_buffer_draft, "Take.", self.DUE, replies=replies)
-        self.assertIn("deletePost", self.sent(1)["query"])
-        self.assertEqual(self.sent(1)["variables"]["input"], {"id": "9"})
+        post = self.call(
+            bot.create_kuffer_post, "k", "Take.", DUE, reply=response({"post": kuffer_post()}, 201)
+        )
+        sent = self.request.call_args.kwargs["json"]
+        self.assertEqual((sent["status"], sent["imageStatus"]), ("draft", "needed"))
+        self.assertEqual(datetime.fromisoformat(sent["dueAt"]), DUE)
+        self.assertEqual(post["due"], DUE)
 
     def test_errors_are_classified(self):
-        def error(code):
-            return {"errors": [{"message": "m", "extensions": {"code": code}}]}
-
-        for kwargs, transient in (
-            ({"replies": [error("UNAUTHORIZED")]}, False),
-            ({"replies": [error("RATE_LIMIT_EXCEEDED")]}, True),
-            ({"replies": [{}], "ok": False, "status": 429}, True),
-            ({"replies": [{}], "ok": False, "status": 401}, False),
+        for reply, transient in (
+            (response({"error": "Sign in first"}, 401), False),
+            (response({}, 503), True),
+            (response({}, 429), True),
+            (bot.requests.ConnectionError(), True),
+            (response({}, 200), False),  # Some other website answered
         ):
-            with self.assertRaises(bot.BufferError) as ctx:
-                self.call(bot.buffer_request, "q", {}, **kwargs)
+            with self.assertRaises(bot.KufferError) as ctx:
+                self.call(bot.kuffer_request, "GET", "posts", reply=reply)
             self.assertIs(ctx.exception.transient, transient)
 
-    def test_reads_every_page(self):
-        def page(due, more):
-            return {
-                "data": {
-                    "posts": {
-                        "edges": [{"node": {"text": "t", "dueAt": due}}],
-                        "pageInfo": {"hasNextPage": more, "endCursor": "c"},
-                    }
-                }
-            }
+    def test_post_changed_while_drawing_is_left_alone(self):
+        self.assertFalse(self.call(bot.save_image, 7, None, reply=response({}, 409)))
+        with self.assertRaises(bot.KufferError):
+            self.call(bot.save_image, 7, None, reply=response({}, 500))
 
-        posts = self.call(
-            bot.fetch_buffer_posts,
-            "org",
-            self.DUE,
-            replies=[page("2026-12-25T09:07:00.000Z", True), page("2026-12-26T09:07:00Z", False)],
-        )
-        self.assertEqual([p["due"].day for p in posts], [25, 26])
-        self.assertEqual(posts[0]["due"], self.DUE)
-        window = self.sent()["variables"]["input"]["filter"]["dueAt"]
-        self.assertEqual(window["start"], "2026-12-24T18:30:00.000Z")
-        self.assertEqual(window["end"], "2026-12-27T18:30:00.000Z")
+    def test_images_go_to_upcoming_posts_that_need_one(self):
+        now = datetime.now(timezone.utc)
+        posts = [
+            kuffer_post(id=i, due=now + timedelta(minutes=minutes), **changes)
+            for i, (minutes, changes) in enumerate(
+                [
+                    (300, {"status": "scheduled"}),
+                    (200, {}),
+                    (10, {}),
+                    (300, {"imageStatus": "done"}),
+                    (300, {"imageStatus": "none"}),
+                    (300, {"status": "posted"}),
+                ]
+            )
+        ]
+        with mock.patch.object(bot, "draw_image", return_value=True) as draw:
+            self.assertEqual(bot.add_missing_images(posts), 2)
+        self.assertEqual([c.args[0]["id"] for c in draw.call_args_list], [1, 0])
 
 
 BRIEF = {
@@ -318,50 +318,15 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(bot.GeminiError, "billing"):
             self.run_with(bot.generate_image, "Take.", replies=replies)
 
-    def test_upload_follows_buffers_protocol(self):
-        asset_id = self.run_with(
-            bot.upload_image, "org1", b"12345", "image/png", replies=[response({"id": "a1"}, 201)]
-        )
-        self.assertEqual(asset_id, "a1")
-        headers = self.post.call_args.kwargs["headers"]
-        self.assertEqual(headers["Upload-Length"], "5")
-        self.assertEqual(
-            headers["Upload-Metadata"], "filename aW1hZ2UucG5n,organizationId b3JnMQ=="
-        )
-
-    def test_missing_upload_permission_is_explained(self):
-        denied = response(status=403, text='{"error": "insufficient_scope"}')
-        with self.assertRaisesRegex(bot.BufferError, "assets:write") as ctx:
-            self.run_with(bot.upload_image, "org1", b"1", "image/png", replies=[denied])
-        self.assertFalse(ctx.exception.transient)
-
-    def edit(self, before, after):
-        with mock.patch.object(
-            bot,
-            "buffer_request",
-            side_effect=[{"post": before}, *({"editPost": {"post": a}} for a in after)],
-        ) as self.request:
-            bot.add_image_to_post("p1", {"image": {"id": "a1"}})
-        return [c.args[1]["input"] for c in self.request.call_args_list[1:]]
-
-    def test_scheduled_post_stays_scheduled(self):
-        state = {"status": "scheduled", "dueAt": "T", "assets": []}
-        (sent,) = self.edit(state, [state])
-        self.assertEqual(sent, {"id": "p1", "assets": [{"image": {"id": "a1"}}]})
-
-    def test_draft_stays_draft(self):
-        state = {"status": "draft", "dueAt": "T", "assets": []}
-        (sent,) = self.edit(state, [state])
-        self.assertIs(sent["saveToDraft"], True)
-
-    def test_post_with_image_or_already_sent_is_left_alone(self):
-        for status, assets in (("draft", [{"id": "own"}]), ("sent", [])):
-            self.assertEqual(self.edit({"status": status, "dueAt": "T", "assets": assets}, []), [])
-
-    def test_accidental_approval_is_undone(self):
-        draft = {"status": "draft", "dueAt": "T", "assets": []}
-        with self.assertRaisesRegex(bot.BufferError, "set back"):
-            self.edit(draft, [{"status": "scheduled", "dueAt": "T"}, draft])
+    def test_images_are_shrunk_to_the_limit(self):
+        noise = Image.effect_noise((1376, 768), 100)
+        png = io.BytesIO()
+        noise.save(png, "PNG")
+        with mock.patch.object(bot, "MAX_IMAGE_BYTES", 200_000):
+            data, width, height = bot.to_jpeg(png.getvalue())
+        self.assertLessEqual(len(data), 200_000)
+        self.assertEqual(Image.open(io.BytesIO(data)).size, (width, height))
+        self.assertAlmostEqual(width / height, 1376 / 768, places=1)
 
 
 if __name__ == "__main__":
